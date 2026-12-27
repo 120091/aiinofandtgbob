@@ -1,13 +1,18 @@
 {
   "functions": {
     "api/webhook.ts": {
-      "maxDuration": 60
+      "maxDuration": 60,
+      "includeFiles": "api/_custom_commands.json"
     },
     "api/set-webhook.ts": {
-      "maxDuration": 15
+      "maxDuration": 15,
+      "includeFiles": "api/_custom_commands.json"
     },
     "api/bot-status.ts": {
       "maxDuration": 15
+    },
+    "api/app.ts": {
+      "maxDuration": 10
     }
   },
   "rewrites": [

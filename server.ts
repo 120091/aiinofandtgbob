@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { GoogleGenAI } from '@google/genai';
 import { getSecretStatusAsync, runSilentDeliberation } from './api/_council';
 import { processTelegramUpdate } from './api/webhook';
+import appHandler from './api/app';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -278,6 +279,10 @@ async function startServer() {
       console.error('Local webhook error:', err);
       res.json({ ok: false });
     }
+  });
+
+  app.get('/api/app', async (req, res) => {
+    await appHandler(req as never, res as never);
   });
 
   app.post('/api/council', async (req, res) => {

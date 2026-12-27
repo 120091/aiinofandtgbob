@@ -135,13 +135,20 @@ export function extractCsvTable(raw: string): string {
   return `\uFEFF${body}\n`;
 }
 
-export function buildBotCommands(): BotCommandSpec[] {
-  return [
+export function buildBotCommands(extraCommands: BotCommandSpec[] = []): BotCommandSpec[] {
+  const base: BotCommandSpec[] = [
     { command: 'start', description: 'Запуск и меню консилиума ИИ' },
     { command: 'menu', description: 'Панель режимов и возможностей' },
+    { command: 'app', description: 'Мини-приложение или виджет в TG' },
+    { command: 'calc', description: 'Живой калькулятор прямо в чате' },
     { command: 'debate', description: 'Глубокий скрытый спор моделей' },
     { command: 'full', description: 'Ответ + полный ход спора ИИ' },
+    { command: 'build', description: 'ИИ сами добавят команду в бота' },
+    { command: 'skills', description: 'Команды, созданные самими ИИ' },
+    { command: 'patch', description: 'Предложить PR-правку на GitHub' },
+    { command: 'delcmd', description: 'Удалить созданную ИИ команду' },
     { command: 'models', description: 'Все живые модели и провайдеры' },
+    { command: 'probe', description: 'Живой тест всех моделей и скорости' },
     { command: 'status', description: 'Состояние ключей и автозамен' },
     { command: 'code', description: 'Совет для кода и поиска багов' },
     { command: 'summary', description: 'Краткая выжимка текста или файла' },
@@ -157,11 +164,36 @@ export function buildBotCommands(): BotCommandSpec[] {
     { command: 'clear', description: 'Сбросить память диалога' },
     { command: 'help', description: 'Все команды и возможности' },
   ];
+
+  const seen = new Set(base.map((c) => c.command));
+  for (const extra of extraCommands) {
+    const clean = extra.command.toLowerCase().replace(/^\//, '').trim();
+    if (/^[a-z][a-z0-9_]{1,30}$/.test(clean) && !seen.has(clean)) {
+      seen.add(clean);
+      base.push({ command: clean, description: extra.description.slice(0, 60) });
+    }
+  }
+  return base.slice(0, 95);
 }
 
-export function buildMainMenuKeyboard() {
+export function buildMainMenuKeyboard(calcWebAppUrl?: string) {
+  const firstRow = calcWebAppUrl
+    ? [
+        { text: '🚀 Мини-приложение', web_app: { url: calcWebAppUrl } },
+        { text: '🧮 Калькулятор в чате', callback_data: 'action:calc' },
+      ]
+    : [
+        { text: '🚀 Мини-приложение', callback_data: 'hint:app' },
+        { text: '🧮 Калькулятор в чате', callback_data: 'action:calc' },
+      ];
+
   return {
     inline_keyboard: [
+      firstRow,
+      [
+        { text: '🛠 Добавить команду (ИИ)', callback_data: 'hint:build' },
+        { text: '🧰 Навыки ИИ', callback_data: 'action:skills' },
+      ],
       [
         { text: '⚔️ Глубокий спор', callback_data: 'hint:debate' },
         { text: '💻 Режим кода', callback_data: 'hint:code' },
@@ -182,14 +214,32 @@ export function buildMainMenuKeyboard() {
   };
 }
 
-export function buildAnswerActionKeyboard(runId: string) {
-  return {
-    inline_keyboard: [
-      [
-        { text: '🔍 Кто спорил', callback_data: `trace:${runId}` },
-        { text: '🔊 Озвучить', callback_data: `tts:${runId}` },
-        { text: '📄 В файл', callback_data: `md:${runId}` },
-      ],
-    ],
-  };
+export interface AnswerActionExtras {
+  webAppUrl?: string;
+  showInlineCalc?: boolean;
+  hasPythonCode?: boolean;
+}
+
+export function buildAnswerActionKeyboard(runId: string, extras: AnswerActionExtras = {}) {
+  const rows: Array<Array<{ text: string; callback_data?: string; web_app?: { url: string } }>> = [];
+
+  const smartRow: Array<{ text: string; callback_data?: string; web_app?: { url: string } }> = [];
+  if (extras.webAppUrl) {
+    smartRow.push({ text: '🚀 Запустить в TG', web_app: { url: extras.webAppUrl } });
+  }
+  if (extras.showInlineCalc) {
+    smartRow.push({ text: '🧮 В чате', callback_data: 'action:calc' });
+  }
+  if (extras.hasPythonCode) {
+    smartRow.push({ text: '🐍 Скачать .py', callback_data: `py:${runId}` });
+  }
+  if (smartRow.length > 0) rows.push(smartRow);
+
+  rows.push([
+    { text: '🔍 Кто спорил', callback_data: `trace:${runId}` },
+    { text: '🔊 Озвучить', callback_data: `tts:${runId}` },
+    { text: '📄 В файл', callback_data: `md:${runId}` },
+  ]);
+
+  return { inline_keyboard: rows };
 }

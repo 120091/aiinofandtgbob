@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { buildBotCommands } from './_tg_format.js';
+import { listCustomCommands } from './_plugins.js';
 
 type VercelRequest = IncomingMessage & {
   query?: Record<string, string | string[] | undefined>;
@@ -42,24 +43,40 @@ export default async function handler(req: VercelRequest, res: VercelResponse): 
   const protocol = host.includes('localhost') ? 'http' : 'https';
   const webhookUrl = `${protocol}://${host}/api/webhook`;
 
-  const resp = await fetch(`https://api.telegram.org/bot${token}/setWebhook`, {
+  let resp = await fetch(`https://api.telegram.org/bot${token}/setWebhook`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
       url: webhookUrl,
       secret_token: expectedSecret,
-      allowed_updates: ['message', 'callback_query'],
+      allowed_updates: ['message', 'callback_query', 'widget_query'],
       drop_pending_updates: true,
     }),
   });
+  let data = await resp.json();
 
-  const data = await resp.json();
+  // Safe fallback if Bot API version rejects widget_query in allowed_updates
+  if (!resp.ok || !(data as { ok?: boolean }).ok) {
+    resp = await fetch(`https://api.telegram.org/bot${token}/setWebhook`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        url: webhookUrl,
+        secret_token: expectedSecret,
+        allowed_updates: ['message', 'callback_query'],
+        drop_pending_updates: true,
+      }),
+    });
+    data = await resp.json();
+  }
+
+  const customCmds = listCustomCommands().map((c) => ({ command: c.command, description: c.description }));
 
   // Register sleek native Telegram `/` command menu automatically
   const commandsResp = await fetch(`https://api.telegram.org/bot${token}/setMyCommands`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ commands: buildBotCommands() }),
+    body: JSON.stringify({ commands: buildBotCommands(customCmds) }),
   }).catch(() => null);
   const commandsData = commandsResp ? await commandsResp.json().catch(() => null) : null;
 
@@ -67,5 +84,6 @@ export default async function handler(req: VercelRequest, res: VercelResponse): 
     webhookUrl,
     telegramResponse: data,
     commandsRegistered: Boolean(commandsData && (commandsData as { ok?: boolean }).ok),
+    totalCommands: buildBotCommands(customCmds).length,
   });
 }

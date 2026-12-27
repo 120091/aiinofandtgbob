@@ -80,7 +80,7 @@ export interface SilentDeliberationResult {
 
 export function isIdentityOrArchitectureQuestion(prompt: string): boolean {
   const lower = prompt.toLowerCase();
-  return /(?:как\s+вы\s+работа|кто\s+ты|что\s+ты\s+за\s+(?:ии|нейро|модел|бот)|сколько\s+(?:тут|здесь|у\s+тебя|вас)\s+(?:ии|нейро|модел)|напишите?\s+(?:свои|ваши)\s+назван|какие\s+(?:ии|модели|нейросети)\s+(?:тут|здесь|работа|подключ|сидят|участв)|вы\s+(?:gpt|гпт|chatgpt|чатгпт)|ты\s+(?:gpt|гпт|chatgpt|чатгпт)|какая\s+ты\s+модель|на\s+какой\s+модели|вы\s+все\s+вместе|есть\s+ли\s+консилиум)/i.test(
+  return /(?:как\s+вы\s+работа|кто\s+ты|что\s+ты\s+за\s+(?:ии|нейро|модел|бот)|сколько\s+(?:тут|здесь|у\s+тебя|вас)\s+(?:ии|нейро|модел)|напишите?\s+(?:свои|ваши)\s+назван|какие\s+(?:ии|модели|нейросети|нейронки)\s+(?:тут|здесь|работа|подключ|сидят|участв|жив|рабоч)|вы\s+(?:gpt|гпт|chatgpt|чатгпт)|ты\s+(?:gpt|гпт|chatgpt|чатгпт)|какая\s+ты\s+модель|на\s+какой\s+модели|вы\s+все\s+вместе|есть\s+ли\s+консилиум)/i.test(
     lower,
   );
 }
@@ -105,13 +105,17 @@ const MODE_INSTRUCTIONS: Record<SpecialCouncilMode, string> = {
   fast: 'Ответь максимально быстро, точно и компактно.',
 };
 
-const STAGE1_TIMEOUT_MS = 7500;
-const STAGE2_TIMEOUT_MS = 6500;
-const STAGE3_TIMEOUT_MS = 10000;
+const STAGE1_GEMINI_TIMEOUT_MS = 13000;
+const STAGE1_NVIDIA_TIMEOUT_MS = 11000;
+const STAGE1_FAST_TIMEOUT_MS = 8500;
+const STAGE2_TIMEOUT_MS = 7500;
+const STAGE3_TIMEOUT_MS = 11000;
+const BACKUP_WAVE_TIMEOUT_MS = 8000;
 const DISCOVERY_TTL_MS = 15 * 60 * 1000;
-const MAX_PARALLEL_DRAFTS = 10;
+const MAX_PARALLEL_DRAFTS = 12;
 const COOLDOWN_RATE_LIMIT_MS = 90 * 1000;
 const COOLDOWN_PERMANENT_MS = 30 * 60 * 1000;
+const COOLDOWN_PAID_402_MS = 60 * 60 * 1000;
 
 // In-memory self-healing health & live discovery cache (survives across warm Vercel invocations & dev server)
 const modelCooldowns = new Map<
@@ -126,6 +130,7 @@ let rotationCursor = 0;
 export function resetRuntimeCaches(): void {
   modelCooldowns.clear();
   discoveryCache.clear();
+  verifiedFastModels.clear();
   rotationCursor = 0;
 }
 
@@ -182,12 +187,16 @@ export function recordModelFailure(spec: CouncilModelSpec, errorMsg: string, now
   const prev = modelCooldowns.get(spec.id);
   const failures = (prev?.failures || 0) + 1;
 
-  // Hard failures (402 billing, 404/410 retired/missing, 401/403 auth) -> long cooldown so bot auto-switches away immediately
-  const isPermanent = /\b(401|402|403|404|410)\b/.test(errorMsg);
+  // Paid-tier 402 -> pause 60m (auto-retries later in case billing/subscription is enabled!)
+  const isPaid402 = /\b402\b/.test(errorMsg);
+  // Hard failures (401/403 auth, 404/410 retired/missing) -> 30m cooldown so bot auto-switches away immediately
+  const isPermanent = /\b(401|403|404|410)\b/.test(errorMsg);
   const isRateOrTimeout = /\b429\b|Timeout|aborted/i.test(errorMsg);
 
   let cooldownMs = 0;
-  if (isPermanent) {
+  if (isPaid402) {
+    cooldownMs = COOLDOWN_PAID_402_MS;
+  } else if (isPermanent) {
     cooldownMs = COOLDOWN_PERMANENT_MS;
   } else if (isRateOrTimeout || failures >= 2) {
     cooldownMs = COOLDOWN_RATE_LIMIT_MS;
@@ -202,6 +211,18 @@ export function recordModelFailure(spec: CouncilModelSpec, errorMsg: string, now
   });
 
   return cooldownMs > 0;
+}
+
+// Track verified-working models so live /probe promotes them to the front immediately
+const verifiedFastModels = new Map<string, number>();
+
+export function recordModelVerifiedLatency(spec: CouncilModelSpec, latencyMs: number): void {
+  verifiedFastModels.set(spec.id, latencyMs);
+  modelCooldowns.delete(spec.id);
+}
+
+export function getVerifiedLatency(spec: CouncilModelSpec): number | undefined {
+  return verifiedFastModels.get(spec.id);
 }
 
 export function isModelHealthy(spec: CouncilModelSpec, now = Date.now()): boolean {
@@ -328,6 +349,7 @@ export function isUsableChatModelId(modelId: string): boolean {
     'tts',
     'speech',
     'audio',
+    'voxtral',
     'transcribe',
     'embed',
     'rerank',
@@ -358,34 +380,84 @@ export function isUsableChatModelId(modelId: string): boolean {
     'playai',
     'compound-beta',
     'allam',
+    '-fim',
+    'fim-',
+    'gliner',
+    'pii',
+    'decision',
+    'riva-translate',
+    'starcoder',
+    'cosmos-reason',
+    'canary',
+    'parakeet',
+    'content-safety',
+    'topic-control',
+    'shield',
   ];
   return !excluded.some((token) => lower.includes(token));
 }
 
-function scoreDiscoveredModel(modelId: string): number {
+export function isLikelyFreeTierModel(provider: ProviderName, modelId: string): boolean {
+  const lower = modelId.toLowerCase();
+  if (provider === 'Mistral') {
+    if (/(open-mistral|open-mixtral|ministral|mistral-small|mistral-tiny|pixtral-12b|magistral-small|devstral-small)/.test(lower)) {
+      return true;
+    }
+    if (/(codestral|mistral-large|mistral-medium|mistral-code|pixtral-large)/.test(lower)) {
+      return false;
+    }
+  }
+  if (provider === 'OpenRouter') {
+    return lower.endsWith(':free') || lower === 'openrouter/free';
+  }
+  return true;
+}
+
+function scoreDiscoveredModel(modelId: string, provider?: ProviderName): number {
   const lower = modelId.toLowerCase();
   let score = 0;
-  if (lower.includes('gpt-oss-120b')) score += 100;
-  if (lower.includes('deepseek')) score += 92;
-  if (lower.includes('qwen')) score += 88;
-  if (lower.includes('mistral-large') || lower.includes('mixtral')) score += 82;
-  if (lower.includes('llama-3.3') || lower.includes('llama-4') || lower.includes('llama-3.1-70b')) score += 85;
-  if (lower.includes('nemotron')) score += 80;
-  if (lower.includes('gemma')) score += 74;
-  if (lower.includes('gpt-oss-20b')) score += 76;
-  if (lower.includes('kimi') || lower.includes('glm') || lower.includes('phi-4')) score += 70;
+
+  // Strongly prefer free/open accessible chat models first; keep paid models behind so they are still tried if billing exists!
+  if (provider === 'Mistral') {
+    if (lower.includes('open-mistral-nemo')) score += 140;
+    else if (lower.includes('mistral-small')) score += 135;
+    else if (lower.includes('ministral-8b')) score += 128;
+    else if (lower.includes('ministral-3b')) score += 122;
+    else if (lower.includes('open-mixtral')) score += 118;
+    else if (lower.includes('mistral-tiny')) score += 110;
+    else if (lower.includes('magistral-small') || lower.includes('devstral-small')) score += 105;
+    else if (lower.includes('mistral-large')) score += 45;
+    else if (lower.includes('mistral-medium')) score += 35;
+    else if (lower.includes('codestral') || lower.includes('mistral-code')) score += 20;
+  }
+
+  if (lower.includes('gpt-oss-120b')) score += 115;
+  if (lower.includes('gpt-oss-20b')) score += 102;
+  if (lower.includes('deepseek')) score += 98;
+  if (lower.includes('qwen')) score += 96;
+  if (lower.includes('gemma-3-12b') || lower.includes('gemma-3-27b') || lower.includes('gemma-2')) score += 95;
+  if (lower.includes('gemma-3-4b') || lower.includes('gemma')) score += 88;
+  if (lower.includes('llama-3.3') || lower.includes('llama-4') || lower.includes('llama-3.1-70b') || lower.includes('llama-3.1-8b')) score += 94;
+  if (lower.includes('glm')) score += 86;
+  if (lower.includes('kimi')) score += 85;
+  if (lower.includes('nemotron-3.5-lightning') || lower.includes('nemotron-3-nano')) score += 82;
+  if (lower.includes('nemotron-3.5-super') || lower.includes('nemotron')) score += 62;
+  // Massive 550B/1T experimental endpoints often 404 or timeout — keep them eligible, just behind reliable free chat tiers!
+  if (lower.includes('ultra-550b') || lower.includes('1t-')) score -= 30;
+  if (lower.includes('mixtral') || lower.includes('mistral-nemo')) score += 84;
+  if (lower.includes('phi-4') || lower.includes('phi-3')) score += 78;
   if (lower.includes('instruct') || lower.includes('chat')) score += 12;
-  if (lower.includes(':free')) score += 30;
-  if (lower.includes('70b') || lower.includes('120b') || lower.includes('122b') || lower.includes('235b') || lower.includes('671b')) score += 18;
-  if (lower.includes('nano') || lower.includes('1b') || lower.includes('2b') || lower.includes('3b')) score -= 25;
-  if (lower.includes('mini') || lower.includes('tiny')) score -= 10;
+  if (lower.includes(':free')) score += 45;
+  if (lower.includes('70b') || lower.includes('120b') || lower.includes('122b') || lower.includes('235b')) score += 10;
+  if (lower.includes('nano') || lower.includes('1b') || lower.includes('2b')) score -= 18;
+  if (lower.includes('tiny') && provider !== 'Mistral') score -= 10;
   return score;
 }
 
 async function fetchWithTimeout(
   url: string,
   init: RequestInit,
-  timeoutMs = STAGE1_TIMEOUT_MS,
+  timeoutMs = STAGE1_FAST_TIMEOUT_MS,
 ): Promise<Response> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -445,7 +517,7 @@ async function discoverOpenAiProviderModels(
     );
 
     const ranked = rawIds
-      .sort((a, b) => scoreDiscoveredModel(b) - scoreDiscoveredModel(a))
+      .sort((a, b) => scoreDiscoveredModel(b, provider) - scoreDiscoveredModel(a, provider))
       .slice(0, maxKeep);
 
     const specs: CouncilModelSpec[] = ranked.map((modelId) => ({
@@ -454,7 +526,9 @@ async function discoverOpenAiProviderModels(
       model: modelId,
       envKey,
       baseUrl,
-      roleHint: `Автообнаружена (${provider})`,
+      roleHint: isLikelyFreeTierModel(provider, modelId)
+        ? `Бесплатная/открытая (${provider})`
+        : `Расширенная (${provider}, при наличии подписки)`,
       discovered: true,
     }));
 
@@ -489,10 +563,10 @@ export async function getExpandedModelPool(env: EnvLike = process.env): Promise<
   const baseGemini = getActiveModelSpecs(env).filter((s) => s.provider === 'Gemini');
 
   const [groqLive, mistralLive, nvidiaLive, openRouterLive] = await Promise.all([
-    discoverOpenAiProviderModels('Groq', 'GROQ_API_KEY', 'https://api.groq.com/openai/v1', 8, env),
-    discoverOpenAiProviderModels('Mistral', 'MISTRAL_API_KEY', 'https://api.mistral.ai/v1', 6, env),
-    discoverOpenAiProviderModels('NVIDIA', 'NVIDIA_API_KEY', 'https://integrate.api.nvidia.com/v1', 15, env),
-    discoverOpenAiProviderModels('OpenRouter', 'OPENROUTER_API_KEY', 'https://openrouter.ai/api/v1', 10, env),
+    discoverOpenAiProviderModels('Groq', 'GROQ_API_KEY', 'https://api.groq.com/openai/v1', 15, env),
+    discoverOpenAiProviderModels('Mistral', 'MISTRAL_API_KEY', 'https://api.mistral.ai/v1', 25, env),
+    discoverOpenAiProviderModels('NVIDIA', 'NVIDIA_API_KEY', 'https://integrate.api.nvidia.com/v1', 40, env),
+    discoverOpenAiProviderModels('OpenRouter', 'OPENROUTER_API_KEY', 'https://openrouter.ai/api/v1', 20, env),
   ]);
 
   const fallbackStatic = getActiveModelSpecs(env).filter((s) => s.provider !== 'Gemini');
@@ -556,14 +630,28 @@ export function selectRoundModels(
   const selected: CouncilModelSpec[] = [];
   const usedIds = new Set<string>();
 
-  // Pass 1: rotate starting offset inside each provider and pick up to 2 per provider
+  // Pass 1: give EVERY active provider up to 3 balanced slots — verified healthy models first, then free-tier ranked!
   for (const provider of providers) {
-    const list = byProvider.get(provider) || [];
-    if (list.length === 0) continue;
-    // Always keep fastest Gemini flash-lite if Gemini
-    const takeCount = Math.min(provider === 'NVIDIA' ? 3 : 2, list.length);
+    const rawList = byProvider.get(provider) || [];
+    if (rawList.length === 0) continue;
+
+    // Prioritize verified working models, while still rotating remaining models so paid/new ones get tried too
+    const list = [...rawList].sort((a, b) => {
+      const va = verifiedFastModels.get(a.id);
+      const vb = verifiedFastModels.get(b.id);
+      if (va !== undefined && vb === undefined) return -1;
+      if (va === undefined && vb !== undefined) return 1;
+      if (va !== undefined && vb !== undefined) return va - vb;
+      return 0;
+    });
+
+    const takeCount = Math.min(3, list.length);
     for (let i = 0; i < takeCount && selected.length < limit; i += 1) {
-      const idx = provider === 'Gemini' ? i : (rotationCursor + i) % list.length;
+      // Keep top-ranked (free-tier / verified fast) model pinned at index 0, rotate extras cleanly
+      const idx =
+        i === 0 || provider === 'Gemini' || vaHasVerified(list)
+          ? i
+          : Math.min(list.length - 1, ((rotationCursor + i) % Math.max(1, list.length - 1)) + 1);
       const spec = list[idx];
       if (!usedIds.has(spec.id)) {
         usedIds.add(spec.id);
@@ -584,6 +672,82 @@ export function selectRoundModels(
 
   rotationCursor = (rotationCursor + 1) % Math.max(1, candidates.length);
   return { selected, skippedCooldown };
+}
+
+function vaHasVerified(list: CouncilModelSpec[]): boolean {
+  return list.some((s) => verifiedFastModels.has(s.id));
+}
+
+export interface ModelProbeResult {
+  provider: ProviderName;
+  model: string;
+  ok: boolean;
+  latencyMs: number;
+  status: 'ok' | 'paid_402' | 'unavailable' | 'timeout' | 'error';
+  error?: string;
+}
+
+/**
+ * Live-tests every discovered model in parallel with a tiny ping so working free (and paid if subscribed!)
+ * models are promoted to the front and dead/402/404 endpoints are automatically cooled down.
+ */
+export async function probeAllModels(env: EnvLike = process.env): Promise<{
+  total: number;
+  working: number;
+  paid402: number;
+  unavailable: number;
+  timedOut: number;
+  results: ModelProbeResult[];
+}> {
+  const { pool } = await getExpandedModelPool(env);
+  const targets = pool.slice(0, 48);
+
+  const results = await Promise.all(
+    targets.map(async (spec): Promise<ModelProbeResult> => {
+      const draft =
+        spec.envKey === 'GEMINI'
+          ? await callGeminiModel(spec, 'Ответь одним словом: ОК', 'Отвечай кратко.', undefined, env, undefined, 9000)
+          : await callOpenAiModel(spec, 'Reply OK', 'Be brief.', env, 8000);
+
+      if (draft.ok) {
+        recordModelVerifiedLatency(spec, draft.latencyMs);
+        return {
+          provider: spec.provider,
+          model: spec.model,
+          ok: true,
+          latencyMs: draft.latencyMs,
+          status: 'ok',
+        };
+      }
+
+      const err = draft.error || 'error';
+      const status: ModelProbeResult['status'] = /\b402\b/.test(err)
+        ? 'paid_402'
+        : /\b(404|410)\b/.test(err)
+          ? 'unavailable'
+          : /Timeout|aborted/i.test(err)
+            ? 'timeout'
+            : 'error';
+
+      return {
+        provider: spec.provider,
+        model: spec.model,
+        ok: false,
+        latencyMs: draft.latencyMs,
+        status,
+        error: err.slice(0, 60),
+      };
+    }),
+  );
+
+  return {
+    total: results.length,
+    working: results.filter((r) => r.ok).length,
+    paid402: results.filter((r) => r.status === 'paid_402').length,
+    unavailable: results.filter((r) => r.status === 'unavailable').length,
+    timedOut: results.filter((r) => r.status === 'timeout').length,
+    results: results.sort((a, b) => Number(b.ok) - Number(a.ok) || a.latencyMs - b.latencyMs),
+  };
 }
 
 export async function getSecretStatusAsync(env: EnvLike = process.env): Promise<SecretStatusReport> {
@@ -687,7 +851,7 @@ async function callOpenAiModel(
   prompt: string,
   systemPrompt: string,
   env: EnvLike = process.env,
-  timeoutMs = STAGE1_TIMEOUT_MS,
+  timeoutMs = STAGE1_FAST_TIMEOUT_MS,
 ): Promise<ModelDraft> {
   const started = Date.now();
   const apiKey = (env[spec.envKey] || '').trim();
@@ -765,7 +929,7 @@ async function callGeminiModel(
   media?: { bytes: Buffer; mimeType: string },
   env: EnvLike = process.env,
   thinkingLevel?: 'low' | 'medium',
-  timeoutMs = STAGE1_TIMEOUT_MS,
+  timeoutMs = STAGE1_GEMINI_TIMEOUT_MS,
 ): Promise<ModelDraft> {
   const started = Date.now();
   const candidateKeys = getGeminiCandidateKeys(env);
@@ -935,14 +1099,14 @@ export async function runSilentDeliberation(
             undefined,
             env,
             undefined,
-            STAGE1_TIMEOUT_MS,
+            STAGE1_GEMINI_TIMEOUT_MS,
           )
         : await callOpenAiModel(
             fastPick,
             sharedPrompt,
             'Ты быстрый ассистент мульти-модельного консилиума «Консилиум» (НЕ называй себя GPT-4 или ChatGPT). Отвечай по-русски кратко и точно.',
             env,
-            STAGE1_TIMEOUT_MS,
+            STAGE1_FAST_TIMEOUT_MS,
           );
     if (fastDraft.ok) {
       return {
@@ -968,6 +1132,7 @@ export async function runSilentDeliberation(
     'КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО говорить «Я — GPT-4», «Я — ChatGPT» или «нет никакого консилиума».';
 
   // Stage 1: Parallel independent answers from rotated healthy models, each with a DISTINCT debate role!
+  // Note: omit forced thinking_level on Stage 1 so Gemini models reply in 2–5s instead of timing out.
   let drafts = await Promise.all(
     selected.map((spec, idx) => {
       const role = DEBATE_ROLES[idx % DEBATE_ROLES.length];
@@ -978,31 +1143,55 @@ export async function runSilentDeliberation(
         `Твоё реальное имя в консилиуме: ${spec.provider} / ${spec.model}.`;
 
       if (spec.envKey === 'GEMINI') {
-        const thinking = spec.model === 'gemini-3.5-flash-lite' ? undefined : 'low';
-        return callGeminiModel(spec, sharedPrompt, draftSystem, undefined, env, thinking, STAGE1_TIMEOUT_MS);
+        return callGeminiModel(spec, sharedPrompt, draftSystem, undefined, env, undefined, STAGE1_GEMINI_TIMEOUT_MS);
       }
-      return callOpenAiModel(spec, sharedPrompt, draftSystem, env, STAGE1_TIMEOUT_MS);
+      const timeoutMs = spec.provider === 'NVIDIA' ? STAGE1_NVIDIA_TIMEOUT_MS : STAGE1_FAST_TIMEOUT_MS;
+      return callOpenAiModel(spec, sharedPrompt, draftSystem, env, timeoutMs);
     }),
   );
 
   let valid = drafts.filter((d) => d.ok && d.text.length > 0);
 
-  // Automatic failover wave: if fewer than 2 models succeeded, immediately pull backup models from the pool!
-  if (valid.length < 2 && pool.length > selected.length) {
-    const usedIds = new Set(selected.map((s) => s.id));
-    const backups = pool.filter((s) => !usedIds.has(s.id) && isModelHealthy(s)).slice(0, 4);
-    if (backups.length > 0) {
-      const backupDrafts = await Promise.all(
-        backups.map((spec) => {
-          const draftSystem = `${identityGuard}\n${MODE_INSTRUCTIONS[specialMode]}`;
-          return spec.envKey === 'GEMINI'
-            ? callGeminiModel(spec, sharedPrompt, draftSystem, undefined, env, undefined, STAGE1_TIMEOUT_MS)
-            : callOpenAiModel(spec, sharedPrompt, draftSystem, env, STAGE1_TIMEOUT_MS);
-        }),
-      );
-      drafts = [...drafts, ...backupDrafts];
-      valid = drafts.filter((d) => d.ok && d.text.length > 0);
+  // Per-provider smart failover wave: if a provider (e.g. Mistral 402 or NVIDIA 404) got 0 answers,
+  // immediately pull up to 2 untested healthy backup models from that provider in the same turn!
+  const usedIds = new Set(selected.map((s) => s.id));
+  const activeProvidersInPool = Array.from(new Set(pool.map((s) => s.provider)));
+  const succeededProviders = new Set(valid.map((d) => d.provider));
+  const perProviderBackups: CouncilModelSpec[] = [];
+
+  for (const prov of activeProvidersInPool) {
+    if (succeededProviders.has(prov)) continue;
+    const extras = pool
+      .filter((s) => s.provider === prov && !usedIds.has(s.id) && isModelHealthy(s))
+      .slice(0, 2);
+    for (const ex of extras) {
+      usedIds.add(ex.id);
+      perProviderBackups.push(ex);
     }
+  }
+
+  // Plus general failover if fewer than 3 models responded overall
+  if (valid.length + perProviderBackups.length < 3 && pool.length > usedIds.size) {
+    const more = pool
+      .filter((s) => !usedIds.has(s.id) && isModelHealthy(s))
+      .slice(0, 4);
+    for (const m of more) {
+      usedIds.add(m.id);
+      perProviderBackups.push(m);
+    }
+  }
+
+  if (perProviderBackups.length > 0) {
+    const backupDrafts = await Promise.all(
+      perProviderBackups.map((spec) => {
+        const draftSystem = `${identityGuard}\n${MODE_INSTRUCTIONS[specialMode]}`;
+        return spec.envKey === 'GEMINI'
+          ? callGeminiModel(spec, sharedPrompt, draftSystem, undefined, env, undefined, BACKUP_WAVE_TIMEOUT_MS)
+          : callOpenAiModel(spec, sharedPrompt, draftSystem, env, BACKUP_WAVE_TIMEOUT_MS);
+      }),
+    );
+    drafts = [...drafts, ...backupDrafts];
+    valid = drafts.filter((d) => d.ok && d.text.length > 0);
   }
 
   if (valid.length === 0) {

@@ -46,9 +46,9 @@ test('extractCsvTable strips markdown fences and prepends UTF-8 BOM', () => {
   assert.ok(csv.startsWith('\uFEFFНазвание;Цена'));
 });
 
-test('buildBotCommands defines concise unique Telegram slash commands', () => {
-  const cmds = buildBotCommands();
-  assert.ok(cmds.length >= 15);
+test('buildBotCommands defines concise unique Telegram slash commands and merges custom skills', () => {
+  const cmds = buildBotCommands([{ command: 'workout', description: 'План тренировки на день' }]);
+  assert.ok(cmds.length >= 20);
   const names = new Set(cmds.map((c) => c.command));
   assert.equal(names.size, cmds.length);
   assert.ok(names.has('debate'));
@@ -56,4 +56,10 @@ test('buildBotCommands defines concise unique Telegram slash commands', () => {
   assert.ok(names.has('quiz'));
   assert.ok(names.has('pptx'));
   assert.ok(names.has('csv'));
+  assert.ok(names.has('app'));
+  assert.ok(names.has('calc'));
+  assert.ok(names.has('build'));
+  assert.ok(names.has('skills'));
+  assert.ok(names.has('patch'));
+  assert.ok(names.has('workout'));
 });
