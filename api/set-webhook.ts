@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
+import { buildBotCommands } from './_tg_format.js';
 
 type VercelRequest = IncomingMessage & {
   query?: Record<string, string | string[] | undefined>;
@@ -47,13 +48,24 @@ export default async function handler(req: VercelRequest, res: VercelResponse): 
     body: JSON.stringify({
       url: webhookUrl,
       secret_token: expectedSecret,
+      allowed_updates: ['message', 'callback_query'],
       drop_pending_updates: true,
     }),
   });
 
   const data = await resp.json();
+
+  // Register sleek native Telegram `/` command menu automatically
+  const commandsResp = await fetch(`https://api.telegram.org/bot${token}/setMyCommands`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ commands: buildBotCommands() }),
+  }).catch(() => null);
+  const commandsData = commandsResp ? await commandsResp.json().catch(() => null) : null;
+
   res.status(resp.ok ? 200 : 502).json({
     webhookUrl,
     telegramResponse: data,
+    commandsRegistered: Boolean(commandsData && (commandsData as { ok?: boolean }).ok),
   });
 }

@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   getActiveModelSpecs,
   getSecretStatus,
+  isIdentityOrArchitectureQuestion,
   isModelHealthy,
   isUsableChatModelId,
   recordModelFailure,
@@ -12,6 +13,15 @@ import {
   selectRoundModels,
   stripThinkingTags,
 } from './_council';
+
+test('isIdentityOrArchitectureQuestion detects meta questions about council and GPT-4', () => {
+  assert.equal(
+    isIdentityOrArchitectureQuestion('привет, хочу узнать как вы работаете, сколько тут щас ИИ сидят напишите свои названия'),
+    true,
+  );
+  assert.equal(isIdentityOrArchitectureQuestion('ты GPT-4 или несколько моделей?'), true);
+  assert.equal(isIdentityOrArchitectureQuestion('сколько будет 19 * 21?'), false);
+});
 
 test('stripThinkingTags removes DeepSeek R1 think blocks and unclosed trailing tags', () => {
   const withClosed = '<think>\nшаг 1\nшаг 2\n</think>\n\nГотовый ответ: 42.';

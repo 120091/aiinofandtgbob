@@ -56,6 +56,16 @@ export interface SecretStatusReport {
   autoRotationEnabled: boolean;
 }
 
+export type SpecialCouncilMode =
+  | 'default'
+  | 'debate'
+  | 'code'
+  | 'summary'
+  | 'translate'
+  | 'teach'
+  | 'proscons'
+  | 'fast';
+
 export interface SilentDeliberationResult {
   finalAnswer: string;
   critiqueSummary: string;
@@ -67,6 +77,33 @@ export interface SilentDeliberationResult {
   poolSize: number;
   autoSwitchedModels: string[];
 }
+
+export function isIdentityOrArchitectureQuestion(prompt: string): boolean {
+  const lower = prompt.toLowerCase();
+  return /(?:как\s+вы\s+работа|кто\s+ты|что\s+ты\s+за\s+(?:ии|нейро|модел|бот)|сколько\s+(?:тут|здесь|у\s+тебя|вас)\s+(?:ии|нейро|модел)|напишите?\s+(?:свои|ваши)\s+назван|какие\s+(?:ии|модели|нейросети)\s+(?:тут|здесь|работа|подключ|сидят|участв)|вы\s+(?:gpt|гпт|chatgpt|чатгпт)|ты\s+(?:gpt|гпт|chatgpt|чатгпт)|какая\s+ты\s+модель|на\s+какой\s+модели|вы\s+все\s+вместе|есть\s+ли\s+консилиум)/i.test(
+    lower,
+  );
+}
+
+const DEBATE_ROLES = [
+  { name: 'Аналитик', instruction: 'Дай точный, логичный и хорошо структурированный разбор фактов.' },
+  { name: 'Критик-скептик', instruction: 'Найди скрытые ошибки, подводные камни, неверные предпосылки и дай наиболее точный ответ.' },
+  { name: 'Практик', instruction: 'Сфокусируйся на конкретной пользе, реальных шагах и применимых примерах.' },
+  { name: 'Инженер-архитектор', instruction: 'Проверь логику, расчёты, граничные случаи и техническую корректность.' },
+  { name: 'Фактчекер', instruction: 'Жёстко проверяй каждый факт и формулу. Не выдумывай ничего неподтверждённого.' },
+  { name: 'Редактор', instruction: 'Сформулируй ответ предельно понятно, без воды, но не теряя важных деталей.' },
+];
+
+const MODE_INSTRUCTIONS: Record<SpecialCouncilMode, string> = {
+  default: 'Отвечай точно, по делу, структурировано и на естественном русском языке.',
+  debate: 'Это режим глубокого спора: внимательно ищи противоречия, слабые аргументы и неточности.',
+  code: 'Ты старший инженер-ревьюер. Выдай чистый, рабочий код без багов, объясни ключевые места и укажи важные риски безопасности.',
+  summary: 'Сделай максимально ёмкую, точную и структурированную выжимку: главный вывод, ключевые пункты списком, цифры и действия.',
+  translate: 'Выполни естественный, точный и стилистически выверенный перевод, сохраняя смысл, термины и форматирование оригинала.',
+  teach: 'Объясни тему простым языком: сначала суть в 2 предложениях, затем понятная аналогия, 1–2 примера и короткий вывод.',
+  proscons: 'Сделай честное сравнение: плюсы, минусы, риски, кому что подходит лучше, и дай чёткую итоговую рекомендацию.',
+  fast: 'Ответь максимально быстро, точно и компактно.',
+};
 
 const STAGE1_TIMEOUT_MS = 7500;
 const STAGE2_TIMEOUT_MS = 6500;
@@ -452,10 +489,10 @@ export async function getExpandedModelPool(env: EnvLike = process.env): Promise<
   const baseGemini = getActiveModelSpecs(env).filter((s) => s.provider === 'Gemini');
 
   const [groqLive, mistralLive, nvidiaLive, openRouterLive] = await Promise.all([
-    discoverOpenAiProviderModels('Groq', 'GROQ_API_KEY', 'https://api.groq.com/openai/v1', 6, env),
-    discoverOpenAiProviderModels('Mistral', 'MISTRAL_API_KEY', 'https://api.mistral.ai/v1', 4, env),
-    discoverOpenAiProviderModels('NVIDIA', 'NVIDIA_API_KEY', 'https://integrate.api.nvidia.com/v1', 10, env),
-    discoverOpenAiProviderModels('OpenRouter', 'OPENROUTER_API_KEY', 'https://openrouter.ai/api/v1', 8, env),
+    discoverOpenAiProviderModels('Groq', 'GROQ_API_KEY', 'https://api.groq.com/openai/v1', 8, env),
+    discoverOpenAiProviderModels('Mistral', 'MISTRAL_API_KEY', 'https://api.mistral.ai/v1', 6, env),
+    discoverOpenAiProviderModels('NVIDIA', 'NVIDIA_API_KEY', 'https://integrate.api.nvidia.com/v1', 15, env),
+    discoverOpenAiProviderModels('OpenRouter', 'OPENROUTER_API_KEY', 'https://openrouter.ai/api/v1', 10, env),
   ]);
 
   const fallbackStatic = getActiveModelSpecs(env).filter((s) => s.provider !== 'Gemini');
@@ -830,13 +867,17 @@ export async function runSilentDeliberation(
   userPrompt: string,
   options: {
     debateMode?: boolean;
+    specialMode?: SpecialCouncilMode;
     media?: { bytes: Buffer; mimeType: string };
     env?: EnvLike;
     rawJsonOutput?: boolean;
+    conversationContext?: string;
   } = {},
 ): Promise<SilentDeliberationResult> {
   const started = Date.now();
   const env = options.env || process.env;
+  const specialMode: SpecialCouncilMode =
+    options.specialMode || (options.debateMode ? 'debate' : 'default');
   const { pool } = await getExpandedModelPool(env);
 
   if (pool.length === 0) {
@@ -855,7 +896,10 @@ export async function runSilentDeliberation(
   }
 
   // Optional Stage 0: extract media facts with Gemini so ALL text models can deliberate on the same photo/video/PDF
-  let sharedPrompt = userPrompt;
+  let sharedPrompt = options.conversationContext
+    ? `Контекст предыдущего диалога:\n${options.conversationContext}\n\nТекущий запрос пользователя:\n${userPrompt}`
+    : userPrompt;
+
   if (options.media && getGeminiApiKey(env)) {
     const geminiSpec = pool.find((s) => s.supportsDirectMedia);
     if (geminiSpec) {
@@ -870,21 +914,69 @@ export async function runSilentDeliberation(
       );
       if (visionDraft.ok && visionDraft.text) {
         sharedPrompt =
-          `Запрос пользователя: ${userPrompt}\n\n` +
+          `${sharedPrompt}\n\n` +
           `[Извлечённые факты из прикреплённого медиафайла]\n${visionDraft.text}`;
       }
     }
   }
 
+  // Fast single-shot mode for /ask
+  if (specialMode === 'fast') {
+    const fastPick =
+      pool.find((s) => s.id === 'groq-gpt-oss-20b' && isModelHealthy(s)) ||
+      pool.find((s) => s.id === 'gemini-flash-lite' && isModelHealthy(s)) ||
+      pool[0];
+    const fastDraft =
+      fastPick.envKey === 'GEMINI'
+        ? await callGeminiModel(
+            fastPick,
+            sharedPrompt,
+            'Ты быстрый ассистент мульти-модельного консилиума «Консилиум» (НЕ называй себя GPT-4 или ChatGPT). Отвечай по-русски кратко и точно.',
+            undefined,
+            env,
+            undefined,
+            STAGE1_TIMEOUT_MS,
+          )
+        : await callOpenAiModel(
+            fastPick,
+            sharedPrompt,
+            'Ты быстрый ассистент мульти-модельного консилиума «Консилиум» (НЕ называй себя GPT-4 или ChatGPT). Отвечай по-русски кратко и точно.',
+            env,
+            STAGE1_TIMEOUT_MS,
+          );
+    if (fastDraft.ok) {
+      return {
+        finalAnswer: sanitizeFinalAnswer(fastDraft.text),
+        critiqueSummary: '',
+        drafts: [fastDraft],
+        participants: [fastDraft.provider],
+        modelsUsed: [`${fastDraft.provider}/${fastDraft.model}`],
+        judgeUsed: `${fastDraft.provider}/${fastDraft.model}`,
+        totalLatencyMs: Date.now() - started,
+        poolSize: pool.length,
+        autoSwitchedModels: [],
+      };
+    }
+  }
+
+  const askingIdentity = isIdentityOrArchitectureQuestion(userPrompt);
   const { selected, skippedCooldown } = selectRoundModels(pool, MAX_PARALLEL_DRAFTS);
 
-  const draftSystem =
-    'Ты один из экспертов скрытого консилиума ИИ. Отвечай по-русски точно, по существу, без воды и саморекламы. ' +
-    'Не упоминай, что ты модель или участник совета. Проверяй факты и не выдумывай несуществующие API.';
+  const identityGuard =
+    'ВАЖНО: ты работаешь НЕ как одиночная модель и НЕ как ChatGPT/GPT-4. ' +
+    'Ты — часть настоящего мульти-провайдерного консилиума «Консилиум», где разные нейросети (Gemini, Groq, NVIDIA NIM, Mistral, OpenRouter) параллельно спорят и сверяют друг друга. ' +
+    'КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО говорить «Я — GPT-4», «Я — ChatGPT» или «нет никакого консилиума».';
 
-  // Stage 1: Parallel independent answers from rotated healthy subset of models across ALL providers
+  // Stage 1: Parallel independent answers from rotated healthy models, each with a DISTINCT debate role!
   let drafts = await Promise.all(
-    selected.map((spec) => {
+    selected.map((spec, idx) => {
+      const role = DEBATE_ROLES[idx % DEBATE_ROLES.length];
+      const draftSystem =
+        `${identityGuard}\n` +
+        `Твоя роль в этом скрытом споре: ${role.name}. ${role.instruction}\n` +
+        `Режим задачи: ${MODE_INSTRUCTIONS[specialMode]}\n` +
+        `Твоё реальное имя в консилиуме: ${spec.provider} / ${spec.model}.`;
+
       if (spec.envKey === 'GEMINI') {
         const thinking = spec.model === 'gemini-3.5-flash-lite' ? undefined : 'low';
         return callGeminiModel(spec, sharedPrompt, draftSystem, undefined, env, thinking, STAGE1_TIMEOUT_MS);
@@ -895,17 +987,18 @@ export async function runSilentDeliberation(
 
   let valid = drafts.filter((d) => d.ok && d.text.length > 0);
 
-  // Automatic failover wave: if fewer than 2 models succeeded, immediately try backup models from the remaining pool!
+  // Automatic failover wave: if fewer than 2 models succeeded, immediately pull backup models from the pool!
   if (valid.length < 2 && pool.length > selected.length) {
     const usedIds = new Set(selected.map((s) => s.id));
     const backups = pool.filter((s) => !usedIds.has(s.id) && isModelHealthy(s)).slice(0, 4);
     if (backups.length > 0) {
       const backupDrafts = await Promise.all(
-        backups.map((spec) =>
-          spec.envKey === 'GEMINI'
+        backups.map((spec) => {
+          const draftSystem = `${identityGuard}\n${MODE_INSTRUCTIONS[specialMode]}`;
+          return spec.envKey === 'GEMINI'
             ? callGeminiModel(spec, sharedPrompt, draftSystem, undefined, env, undefined, STAGE1_TIMEOUT_MS)
-            : callOpenAiModel(spec, sharedPrompt, draftSystem, env, STAGE1_TIMEOUT_MS),
-        ),
+            : callOpenAiModel(spec, sharedPrompt, draftSystem, env, STAGE1_TIMEOUT_MS);
+        }),
       );
       drafts = [...drafts, ...backupDrafts];
       valid = drafts.filter((d) => d.ok && d.text.length > 0);
@@ -930,6 +1023,42 @@ export async function runSilentDeliberation(
   const participants = Array.from(new Set(valid.map((d) => d.provider)));
   const modelsUsed = valid.map((d) => `${d.provider}/${d.model}`);
 
+  // When the user explicitly asks who we are / which models are here, answer with 100% factual runtime truth!
+  if (askingIdentity && !options.rawJsonOutput) {
+    const activeGrouped = new Map<string, string[]>();
+    for (const m of pool) {
+      const list = activeGrouped.get(m.provider) || [];
+      list.push(m.model);
+      activeGrouped.set(m.provider, list);
+    }
+    const poolSummary = Array.from(activeGrouped.entries())
+      .map(([prov, mods]) => `• **${prov} (${mods.length}):** ${mods.slice(0, 6).join(', ')}${mods.length > 6 ? ` и ещё ${mods.length - 6}` : ''}`)
+      .join('\n');
+
+    const answeredNow = valid.map((d) => `• **${d.provider}** — \`${d.model}\` (${d.latencyMs} мс)`).join('\n');
+
+    return {
+      finalAnswer:
+        `Привет! Здесь работает **не один GPT-4**, а настоящий **консилиум из нескольких нейросетей разных компаний**.\n\n` +
+        `**Как это устроено на каждый твой вопрос:**\n` +
+        `1. Запрос параллельно улетает разным моделям с разными ролями (Аналитик, Критик-скептик, Практик, Инженер, Фактчекер).\n` +
+        `2. Отдельный рецензент скрыто сравнивает черновики, ищет ошибки и противоречия.\n` +
+        `3. Финальный арбитр объединяет проверенные факты в **один** точный ответ.\n` +
+        `4. Если какая-то модель зависает или упирается в лимит, бот автоматически откладывает её и переключается на резервные.\n\n` +
+        `**Прямо сейчас в споре на твой вопрос ответили (${valid.length}):**\n${answeredNow}\n\n` +
+        `**Весь активный пул бота (${pool.length} моделей в авторотации):**\n${poolSummary}\n\n` +
+        `Нажми кнопку **«🔍 Кто спорил»** под любым ответом (или отправь \`/full <вопрос>\`), чтобы увидеть реальные черновики и критику моделей!`,
+      critiqueSummary: 'Фактическая сводка сформирована напрямую из активного пула моделей сервера.',
+      drafts,
+      participants,
+      modelsUsed,
+      judgeUsed: 'runtime-truth',
+      totalLatencyMs: Date.now() - started,
+      poolSize: pool.length,
+      autoSwitchedModels: skippedCooldown,
+    };
+  }
+
   if (valid.length === 1) {
     return {
       finalAnswer: sanitizeFinalAnswer(valid[0].text),
@@ -945,10 +1074,13 @@ export async function runSilentDeliberation(
   }
 
   const joinedDrafts = valid
-    .map((d, idx) => `--- Вариант ${idx + 1} (${d.provider}: ${d.model}) ---\n${d.text.slice(0, 1200)}`)
+    .map((d, idx) => {
+      const role = DEBATE_ROLES[idx % DEBATE_ROLES.length].name;
+      return `--- Эксперт ${idx + 1} [${role}] (${d.provider}: ${d.model}) ---\n${d.text.slice(0, 1200)}`;
+    })
     .join('\n\n');
 
-  // Stage 2: Silent cross-verification / critique pass using the fastest model that actually answered!
+  // Stage 2: Silent cross-verification / skeptic critique pass using a fast model (preferably a DIFFERENT provider than the judge!)
   let critiqueSummary = '';
   const fastestDraft = [...valid].sort((a, b) => a.latencyMs - b.latencyMs)[0];
   const verifierSpec =
@@ -960,10 +1092,10 @@ export async function runSilentDeliberation(
     const critiquePrompt =
       `Исходный запрос: ${sharedPrompt}\n\n` +
       `Скрытые черновики разных моделей:\n${joinedDrafts}\n\n` +
-      'Кратко (до 120 слов) перечисли: (1) фактические ошибки или выдумки, если они есть, ' +
-      '(2) в чём модели противоречат друг другу, (3) какие самые ценные детали оставить в финале.';
+      'Кратко (до 150 слов) разбери: (1) фактические ошибки, галлюцинации или выдумки, ' +
+      '(2) в чём модели поспорили друг с другом и кто прав, (3) какие лучшие детали обязательно оставить в финале.';
     const critiqueSystem =
-      'Ты строгий внутренний рецензент. Пиши по-русски сухо и конкретно — твой текст увидит только финальный арбитр.';
+      `${identityGuard}\nТы строгий внутренний критик-рецензент. Пиши сухо и конкретно на русском языке.`;
     const critiqueDraft =
       verifierSpec.envKey === 'GEMINI'
         ? await callGeminiModel(verifierSpec, critiquePrompt, critiqueSystem, undefined, env, undefined, STAGE2_TIMEOUT_MS)
@@ -974,29 +1106,63 @@ export async function runSilentDeliberation(
     }
   }
 
-  // Stage 3: Final silent arbitrator — picks from the fastest healthy models that actually responded!
+  // Optional Stage 2.5 for /debate: second skeptic pass from a DIFFERENT provider to sharpen conflict resolution
+  if (specialMode === 'debate' && valid.length >= 2 && critiqueSummary) {
+    const secondCritic = valid
+      .filter((d) => d.provider !== verifierSpec?.provider)
+      .map((d) => pool.find((s) => s.id === d.id))
+      .find((s): s is CouncilModelSpec => Boolean(s));
+
+    if (secondCritic) {
+      const rebuttalPrompt =
+        `Вопрос: ${sharedPrompt}\n\nРазбор первого критика:\n${critiqueSummary}\n\n` +
+        'Коротко (до 90 слов) добавь, что первый критик мог упустить или в чём стоит перестраховаться.';
+      const rebuttal =
+        secondCritic.envKey === 'GEMINI'
+          ? await callGeminiModel(
+              secondCritic,
+              rebuttalPrompt,
+              `${identityGuard}\nТы второй независимый оппонент.`,
+              undefined,
+              env,
+              undefined,
+              6000,
+            )
+          : await callOpenAiModel(
+              secondCritic,
+              rebuttalPrompt,
+              `${identityGuard}\nТы второй независимый оппонент.`,
+              env,
+              6000,
+            );
+      if (rebuttal.ok && rebuttal.text) {
+        critiqueSummary = `${critiqueSummary}\n\nОппонент (${secondCritic.provider}/${secondCritic.model}):\n${rebuttal.text}`;
+      }
+    }
+  }
+
+  // Stage 3: Final silent arbitrator — picks from the fastest strong healthy models!
   const judgeSystem = options.rawJsonOutput
     ? 'Ты главный арбитр скрытого консилиума. Верни ТОЛЬКО валидный JSON по запрошенной схеме на русском языке без пояснений.'
-    : 'Ты главный арбитр скрытого консилиума нейросетей. ' +
-      'Ты проанализировал черновики всех моделей и внутреннюю критику. ' +
-      'Выдай ОДИН окончательный, точный, понятный и готовый к отправке ответ пользователю на русском языке. ' +
-      'КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО писать фразы «одна модель сказала», «вариант 1», «консилиум пришёл к выводу», ' +
-      '«я сравнил ответы» или показывать внутренние рассуждения — отвечай прямо, уверенно и как единый эксперт.';
+    : `${identityGuard}\n` +
+      `Сейчас над этим вопросом реально спорили ${valid.length} моделей: ${modelsUsed.join(', ')}.\n` +
+      `Режим ответа: ${MODE_INSTRUCTIONS[specialMode]}\n` +
+      'Выдай ОДИН окончательный, точный, красивый и полезный ответ на русском языке (можно использовать **жирный**, `код`, списки). ' +
+      'Не пиши черновики или служебные фразы вроде «вариант 1» или «я сравнил ответы» — выдай готовый чистый результат.';
 
   const judgePrompt =
     `Вопрос пользователя:\n${sharedPrompt}\n\n` +
     `Скрытые черновики экспертов:\n${joinedDrafts}\n\n` +
-    (critiqueSummary ? `Внутренний разбор ошибок и противоречий:\n${critiqueSummary}\n\n` : '') +
-    (options.debateMode
-      ? 'Особое внимание удели разрешению споров и явно проверь каждый спорный факт перед финальным ответом.\n'
+    (critiqueSummary ? `Внутренний разбор споров и ошибок:\n${critiqueSummary}\n\n` : '') +
+    (specialMode === 'debate'
+      ? 'Особое внимание удели разрешению споров: проверь каждый спорный факт и аргументируй итоговый вывод.\n'
       : '') +
     'Сформулируй единый окончательный ответ.';
 
   const sortedValidIds = [...valid]
     .sort((a, b) => {
-      // Slightly prefer large reasoning models when both are fast
-      const aBoost = /120b|hydrogen|large|qwen3\.5|deepseek/i.test(a.model) ? -1200 : 0;
-      const bBoost = /120b|hydrogen|large|qwen3\.5|deepseek/i.test(b.model) ? -1200 : 0;
+      const aBoost = /120b|hydrogen|large|qwen3\.5|deepseek|nemotron.*120b/i.test(a.model) ? -1200 : 0;
+      const bBoost = /120b|hydrogen|large|qwen3\.5|deepseek|nemotron.*120b/i.test(b.model) ? -1200 : 0;
       return a.latencyMs + aBoost - (b.latencyMs + bBoost);
     })
     .map((d) => d.id);
