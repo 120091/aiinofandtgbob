@@ -5,6 +5,9 @@
     },
     "api/set-webhook.ts": {
       "maxDuration": 15
+    },
+    "api/bot-status.ts": {
+      "maxDuration": 15
     }
   },
   "rewrites": [

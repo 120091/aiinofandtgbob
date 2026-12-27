@@ -6,8 +6,8 @@ import {
   extractTextFromDocx,
   extractTextFromPptx,
   parseSlideOutline,
-} from './_office';
-import { getGeminiApiKey, getSecretStatusAsync, runSilentDeliberation } from './_council';
+} from './_office.js';
+import { getGeminiApiKey, getSecretStatusAsync, runSilentDeliberation } from './_council.js';
 
 type VercelRequest = IncomingMessage & {
   body?: unknown;
@@ -454,12 +454,19 @@ export async function processTelegramUpdate(update: TelegramUpdate): Promise<voi
 
 export default async function handler(req: VercelRequest, res: VercelResponse): Promise<void> {
   if (req.method === 'GET') {
-    const status = await getSecretStatusAsync();
-    res.status(200).json({
-      ok: true,
-      service: 'Консилиум Telegram Webhook',
-      ...status,
-    });
+    try {
+      const status = await getSecretStatusAsync();
+      res.status(200).json({
+        ok: true,
+        service: 'Консилиум Telegram Webhook',
+        ...status,
+      });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
     return;
   }
 
