@@ -1,33 +1,24 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  buildDynamicAppPrompt,
   buildMiniAppUrl,
   compressWidgetHtml,
-  detectAppPreset,
   detectCodeArtifacts,
-  getPresetAppHtml,
-  MAX_WIDGET_ZLIB_BYTES,
+  isMiniAppBuildRequest,
+  minifyInlineHtml,
   safeWrapMiniAppHtml,
   signAppToken,
   stripExternalResources,
   verifyAndDecodeAppToken,
 } from './_apps';
 
-test('preset calculator, pomodoro, and passgen fit Telegram Bot API 10.4 4KB zlib limit', () => {
-  for (const preset of ['calc', 'pomodoro', 'passgen'] as const) {
-    const html = getPresetAppHtml(preset);
-    const stats = compressWidgetHtml(html);
-    assert.ok(stats.fitsBotApi104, `${preset} exceeded 4KB zlib: ${stats.zlibBytes} bytes`);
-    assert.ok(stats.zlibBytes <= MAX_WIDGET_ZLIB_BYTES);
-    assert.ok(!/<script[^>]*src=/i.test(html));
-  }
-});
-
 test('signAppToken & verifyAndDecodeAppToken roundtrip cleanly and reject tampering', () => {
   const secret = 'test-webhook-secret-123';
-  const html = '<!doctype html><html><body><h1>Привет</h1></body></html>';
-  const { d, s } = signAppToken(html, secret);
+  const html = '<!doctype html><html><body><h1>Кликер</h1><button>+1</button></body></html>';
+  const { d, s, stats } = signAppToken(html, secret);
 
+  assert.equal(stats.fitsBotApi104, true);
   assert.equal(verifyAndDecodeAppToken(d, s, secret), html);
   assert.equal(verifyAndDecodeAppToken(d, 'tampered_sig', secret), null);
   assert.equal(verifyAndDecodeAppToken(d, s, 'wrong-secret'), null);
@@ -40,39 +31,42 @@ test('stripExternalResources removes external scripts, links, and iframes', () =
   assert.equal(clean, '<div>OK</div>');
 });
 
-test('safeWrapMiniAppHtml wraps fragments with Telegram theme variables', () => {
-  const wrapped = safeWrapMiniAppHtml('<button>Нажми</button>', 'Тест');
+test('minifyInlineHtml and safeWrapMiniAppHtml compress dynamic fragments with Telegram theme vars', () => {
+  const wrapped = safeWrapMiniAppHtml('<!-- comment -->\n<div>\n  <button>Клик</button>\n</div>', 'Игра');
   assert.ok(wrapped.includes('<!doctype html>'));
   assert.ok(wrapped.includes('--tg-theme-bg-color'));
-  assert.ok(wrapped.includes('<button>Нажми</button>'));
+  assert.ok(!wrapped.includes('<!-- comment -->'));
+  assert.ok(compressWidgetHtml(wrapped).fitsBotApi104);
+  assert.equal(minifyInlineHtml('<div>  </div>'), '<div></div>');
 });
 
-test('buildMiniAppUrl creates compact preset URLs and signed custom URLs', () => {
-  const presetLink = buildMiniAppUrl('https://bot.example.com/', { preset: 'calc' });
-  assert.equal(presetLink.url, 'https://bot.example.com/api/app?preset=calc');
-  assert.equal(presetLink.fitsUrl, true);
-
-  const customLink = buildMiniAppUrl('https://bot.example.com', {
-    html: '<div>mini</div>',
-    secret: 'sec',
-  });
-  assert.ok(customLink.url.startsWith('https://bot.example.com/api/app?d='));
-  assert.ok(customLink.url.includes('&s='));
-  assert.equal(customLink.fitsUrl, true);
+test('buildMiniAppUrl builds compact HMAC-signed dynamic URLs', () => {
+  const link = buildMiniAppUrl('https://bot.example.com/', '<div>dynamic game</div>', 'sec');
+  assert.ok(link.url.startsWith('https://bot.example.com/api/app?d='));
+  assert.ok(link.url.includes('&s='));
+  assert.equal(link.fitsUrl, true);
 });
 
-test('detectAppPreset and detectCodeArtifacts detect Python calculator requests accurately', () => {
-  assert.equal(detectAppPreset('Сделай мне базовый калькулятор на питоне'), 'calc');
-  assert.equal(detectAppPreset('нужен таймер помодоро'), 'pomodoro');
-  assert.equal(detectAppPreset('генератор паролей'), 'passgen');
-  assert.equal(detectAppPreset('рецепт борща'), null);
+test('isMiniAppBuildRequest detects natural-language requests for clickers, games, and in-message apps', () => {
+  assert.equal(isMiniAppBuildRequest('сделай кликер на питоне чтобы он был в сообщении то есть мини-апп'), true);
+  assert.equal(isMiniAppBuildRequest('создай крестики-нолики мини-приложение в сообщении чтобы поиграть с тобой'), true);
+  assert.equal(isMiniAppBuildRequest('сделай виджет таймера прямо в сообщении'), true);
+  assert.equal(isMiniAppBuildRequest('объясни теорию относительности простыми словами'), false);
+});
 
-  const artifacts = detectCodeArtifacts(
-    'сделай мне базовый калькулятор на питоне',
-    'Вот код:\n```python\ndef add(a, b):\n    return a + b\nprint(add(2, 3))\n```',
-  );
-  assert.equal(artifacts.isCalculator, true);
+test('detectCodeArtifacts extracts Python and HTML app blocks accurately', () => {
+  const output =
+    '```python\nscore = 0\nprint(score)\n```\n```html\n<div><button id="b">+1</button><script>b.onclick=()=>{}</script></div>\n```';
+  const artifacts = detectCodeArtifacts(output);
   assert.equal(artifacts.hasPythonCode, true);
-  assert.equal(artifacts.preset, 'calc');
-  assert.ok(artifacts.pythonCode.includes('def add'));
+  assert.equal(artifacts.hasHtmlApp, true);
+  assert.ok(artifacts.pythonCode.includes('score = 0'));
+  assert.ok(artifacts.htmlApp.includes('<button'));
+});
+
+test('buildDynamicAppPrompt instructs embedded AI opponent and optional Python code', () => {
+  const p = buildDynamicAppPrompt('крестики-нолики против тебя', true);
+  assert.ok(p.includes('minimax'));
+  assert.ok(p.includes('python'));
+  assert.ok(p.includes('html'));
 });

@@ -63,9 +63,10 @@ test('registerCustomCommand and removeCustomCommand update runtime registry clea
   assert.equal(listCustomCommands().length, 0);
 });
 
-test('isBotEvolutionAllowed enforces TELEGRAM_ADMIN_IDS when set and private-chat default otherwise', () => {
-  assert.equal(isBotEvolutionAllowed(123, 'private', {}).allowed, true);
-  assert.equal(isBotEvolutionAllowed(123, 'group', {}).allowed, false);
+test('isBotEvolutionAllowed locks bot management to TELEGRAM_ADMIN_IDS or default owner 8421570211', () => {
+  assert.equal(isBotEvolutionAllowed(8421570211, 'private', {}).allowed, true);
+  assert.equal(isBotEvolutionAllowed(8421570211, 'group', {}).allowed, true);
+  assert.equal(isBotEvolutionAllowed(123, 'private', {}).allowed, false);
   assert.equal(isBotEvolutionAllowed(42, 'group', { TELEGRAM_ADMIN_IDS: '42, 99' }).allowed, true);
-  assert.equal(isBotEvolutionAllowed(123, 'private', { TELEGRAM_ADMIN_IDS: '42, 99' }).allowed, false);
+  assert.equal(isBotEvolutionAllowed(8421570211, 'private', { TELEGRAM_ADMIN_IDS: '42, 99' }).allowed, false);
 });

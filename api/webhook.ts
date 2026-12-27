@@ -19,15 +19,22 @@ import {
   splitTelegramChunks,
 } from './_tg_format.js';
 import {
+  buildDynamicAppPrompt,
   buildMiniAppUrl,
   compressWidgetHtml,
-  detectAppPreset,
   detectCodeArtifacts,
-  getPresetAppHtml,
+  isMiniAppBuildRequest,
   safeWrapMiniAppHtml,
-  type AppPresetKind,
 } from './_apps.js';
-import { applyCalcKey } from './_calc.js';
+import {
+  applyMultiFileEditPr,
+  closeGitHubPr,
+  listRepoFiles,
+  mergeGitHubPr,
+  parseRepoEditPlan,
+  parseTargetFilesList,
+  readRepoFile,
+} from './_github_dev.js';
 import {
   createGitHubEvolutionPr,
   getCustomCommand,
@@ -133,8 +140,8 @@ async function sendInteractiveAppMessage(
   description: string,
   html: string,
   appOrigin: string,
-  preset?: AppPresetKind,
-): Promise<void> {
+  extraButtons: Array<Array<{ text: string; callback_data?: string; web_app?: { url: string } }>> = [],
+): Promise<{ delivered: 'widget' | 'miniapp' | 'file' }> {
   const stats = compressWidgetHtml(html);
 
   // 1. Try native Telegram Bot API 10.4 in-message HTML Widget first when size fits (≤32 KB raw, ≤4 KB zlib)
@@ -143,18 +150,14 @@ async function sendInteractiveAppMessage(
       chat_id: chatId,
       html,
       caption: `${title} — ${description}`.slice(0, 200),
-      allow_queries: false,
+      allow_queries: true,
     }).catch(() => null);
-    if (widgetRes?.ok) return;
+    if (widgetRes?.ok) return { delivered: 'widget' };
   }
 
   // 2. Seamless production fallback: signed, strictly sandboxed Telegram Mini App button
   const appLink = appOrigin
-    ? buildMiniAppUrl(appOrigin, {
-        preset,
-        html,
-        secret: process.env.TELEGRAM_WEBHOOK_SECRET,
-      })
+    ? buildMiniAppUrl(appOrigin, html, process.env.TELEGRAM_WEBHOOK_SECRET)
     : null;
 
   if (appLink?.fitsUrl && appLink.url) {
@@ -163,17 +166,16 @@ async function sendInteractiveAppMessage(
       chatId,
       `${title}\n\n${description}\n\n` +
         `• Формат: HTML/JS песочница без доступа к сети (${sizeInfo})\n` +
-        `• Совместим с **Telegram Widgets (Bot API 10.4)** и открывается прямо внутри Telegram по кнопке ниже.`,
+        `• Отправку прямо внутрь пузыря (` + '`sendWidget`' + `) Telegram пока ограничивает для обычных ботов — ` +
+        `поэтому приложение открывается мгновенно внутри Telegram по кнопке ниже.`,
       {
         inline_keyboard: [
           [{ text: '🚀 Открыть приложение в TG', web_app: { url: appLink.url } }],
-          ...(preset === 'calc'
-            ? [[{ text: '🧮 Калькулятор прямо в сообщении', callback_data: 'action:calc' }]]
-            : []),
+          ...extraButtons,
         ],
       },
     );
-    return;
+    return { delivered: 'miniapp' };
   }
 
   // 3. Fallback if app is too large for URL or no public origin is configured: send runnable standalone HTML file
@@ -186,6 +188,7 @@ async function sendInteractiveAppMessage(
     'text/html',
     `${title} — открой в браузере (самодостаточный HTML-виджет).`,
   );
+  return { delivered: 'file' };
 }
 
 function saveRunTrace(result: SilentDeliberationResult): string {
@@ -554,46 +557,78 @@ function buildWelcomeText(statusTotal: number, providers: string[]): string {
     `✨ **Консилиум ИИ — мультимодальный бот**\n\n` +
     `Вместо одной модели здесь работают **${statusTotal} нейросетей** (${providers.join(', ') || 'не настроены'}): ` +
     `они получают разные роли, **скрыто спорят, проверяют ошибки друг друга** и выдают **один точный ответ**.\n\n` +
-    `**Интерактивные приложения и саморазвитие:**\n` +
-    `• \`/app <идея>\` — создать интерактивное мини-приложение / виджет в TG\n` +
-    `• \`/calc\` — живой калькулятор с кнопками прямо в сообщении\n` +
-    `• \`/build <описание>\` — ИИ сами добавят новую команду в бота\n` +
-    `• \`/skills\` — список созданных ИИ команд (уже есть \`/prompt\`, \`/plan\`)\n` +
-    `• \`/patch <идея>\` — создать Pull Request на GitHub с правкой бота\n\n` +
-    `**Основные режимы:**\n` +
-    `• \`/debate <вопрос>\` — глубокий спор 2 критиков\n` +
-    `• \`/code <задача>\` — код + кнопка запуска и скачивания \`.py\`\n` +
-    `• \`/summary\` · \`/translate\` · \`/teach\` · \`/proscons\`\n` +
-    `• \`/quiz <тема>\` — опрос · \`/pptx <тема>\` · \`/csv <запрос>\`\n` +
-    `• \`/voice <вопрос>\` · \`/file <запрос>\` · \`/ask\` · \`/full\`\n` +
-    `• \`/models\` · \`/status\` · \`/clear\`\n\n` +
-    `Присылай текст, фото, голосовое, видео (до 15 МБ), PDF, DOCX, PPTX или код!`
+    `**Динамические мини-приложения (любая идея):**\n` +
+    `• \`/app <идея>\` или напиши прямо в чат: *«сделай кликер / игру / инструмент в сообщении»*\n` +
+    `• Никаких шаблонов — ИИ каждый раз пишут новое живое приложение под твой запрос!\n\n` +
+    `**Полное управление кодом бота (только владелец):**\n` +
+    `• \`/edit <задача>\` — ИИ читают реальные файлы репозитория, правят код и открывают PR с кнопкой **Применить (Merge)**\n` +
+    `• \`/repo\` — дерево всех файлов кода бота · \`/read <путь>\` — прочитать файл\n` +
+    `• \`/build <описание>\` — быстро добавить новую команду · \`/skills\` · \`/delcmd\`\n` +
+    `• \`/patch sync\` — закрепить команды в GitHub PR\n\n` +
+    `**Режимы консилиума:**\n` +
+    `• \`/debate\` · \`/code\` · \`/summary\` · \`/translate\` · \`/teach\` · \`/proscons\`\n` +
+    `• \`/quiz\` · \`/pptx\` · \`/csv\` · \`/voice\` · \`/file\` · \`/ask\` · \`/full\`\n` +
+    `• \`/probe\` (тест всех моделей) · \`/models\` · \`/status\` · \`/clear\``
   );
 }
 
-async function handleCallbackQuery(query: TelegramCallbackQuery, appOrigin: string): Promise<void> {
+async function handleCallbackQuery(query: TelegramCallbackQuery, _appOrigin: string): Promise<void> {
   const data = query.data || '';
   const chatId = query.message?.chat?.id;
-  const messageId = query.message?.message_id;
+  const userId = query.from?.id;
+  const chatType = query.message?.chat?.type;
   await tgCall('answerCallbackQuery', { callback_query_id: query.id }).catch(() => undefined);
   if (!chatId) return;
 
-  // Native in-message interactive calculator buttons
-  if (data.startsWith('calc:')) {
-    const rest = data.slice(5);
-    const sep = rest.indexOf(':');
-    const key = sep >= 0 ? rest.slice(0, sep) : 'C';
-    const currentExpr = sep >= 0 ? rest.slice(sep + 1) : '';
-    const updated = applyCalcKey(currentExpr, key);
-    await sendFormattedMessage(chatId, updated.displayText, updated.keyboard, messageId);
+  // Owner-only GitHub PR merge / close directly from Telegram
+  if (data.startsWith('mergepr:')) {
+    const auth = isBotEvolutionAllowed(userId, chatType);
+    if (!auth.allowed) {
+      await sendFormattedMessage(chatId, `🔒 ${auth.reason}`);
+      return;
+    }
+    const prNumber = Number(data.slice(8));
+    const merged = await mergeGitHubPr(prNumber);
+    if (merged.ok) {
+      await sendFormattedMessage(chatId, `✅ **PR #${prNumber} применён!**\nVercel автоматически пересобирает обновлённого бота (~15–30 сек).`);
+    } else {
+      await sendFormattedMessage(chatId, `⚠️ Не удалось слить PR #${prNumber}: ${merged.error}`);
+    }
     return;
   }
 
-  if (data === 'action:calc') {
-    const init = applyCalcKey('', 'C');
-    await sendFormattedMessage(chatId, init.displayText, init.keyboard);
+  if (data.startsWith('closepr:')) {
+    const auth = isBotEvolutionAllowed(userId, chatType);
+    if (!auth.allowed) {
+      await sendFormattedMessage(chatId, `🔒 ${auth.reason}`);
+      return;
+    }
+    const prNumber = Number(data.slice(8));
+    const closed = await closeGitHubPr(prNumber);
+    await sendFormattedMessage(chatId, closed.ok ? `🗑 PR #${prNumber} отклонён и закрыт.` : `⚠️ Ошибка закрытия PR: ${closed.error}`);
     return;
   }
+
+  if (data === 'action:repo') {
+    const auth = isBotEvolutionAllowed(userId, chatType);
+    if (!auth.allowed) {
+      await sendFormattedMessage(chatId, `🔒 ${auth.reason}`);
+      return;
+    }
+    const tree = await listRepoFiles();
+    if (!tree.ok) {
+      await sendFormattedMessage(chatId, `⚠️ ${tree.error}`);
+      return;
+    }
+    await sendFormattedMessage(
+      chatId,
+      `📂 **Файлы бота (${tree.files.length})**\nВетка: \`${tree.branch}\`\n\n` +
+        tree.files.map((f) => `• \`${f}\``).join('\n') +
+        `\n\nПрочитать файл: \`/read api/webhook.ts\`\nИзменить код: \`/edit <что сделать>\``,
+    );
+    return;
+  }
+
   if (data === 'action:skills') {
     await sendFormattedMessage(chatId, buildSkillsReport());
     return;
@@ -624,16 +659,20 @@ async function handleCallbackQuery(query: TelegramCallbackQuery, appOrigin: stri
   if (data.startsWith('hint:')) {
     const cmd = data.slice(5);
     const hints: Record<string, string> = {
-      app: 'Напиши:\n`/app калькулятор`\n`/app таймер помодоро`\n`/app генератор паролей`\nили любую свою идею: `/app кликер космический`',
-      calcapp: appOrigin
-        ? 'Нажми `/app калькулятор` — откроется красивый интерактивный Mini App!'
-        : 'Используй `/calc` для калькулятора прямо в сообщении.',
+      app:
+        'Опиши ЛЮБОЕ интерактивное мини-приложение — ИИ соберут его с нуля под твой запрос:\n' +
+        '• `/app космический кликер с улучшениями и уровнями`\n' +
+        '• `/app крестики-нолики против нейросети`\n' +
+        '• `/app любая твоя идея`',
+      edit:
+        'Попроси ИИ напрямую **изменить код всего бота** (работает через GitHub PR + кнопку Merge):\n' +
+        '• `/edit добавь команду /dice с броском кубика 1–6`\n' +
+        '• `/edit измени текст приветствия и убери лишние кнопки`',
       build:
-        'Попроси ИИ добавить новую команду в бота:\n' +
-        '`/build добавь команду /workout которая составляет план тренировки на 30 минут`\n' +
-        '`/build сделай команду /roast для доброго юмора над идеей`',
+        'Быстрое добавление новой команды без пересборки:\n' +
+        '`/build добавь команду /workout которая составляет план тренировки`',
       debate: 'Напиши:\n`/debate Стоит ли переписывать проект с Python на TypeScript?`',
-      code: 'Напиши:\n`/code Сделай мне базовый калькулятор на питоне`',
+      code: 'Напиши:\n`/code <описание задачи>`',
       pptx: 'Напиши:\n`/pptx План запуска Telegram-магазина на 7 слайдов`',
       csv: 'Напиши:\n`/csv Сравнительная таблица 5 бесплатных API нейросетей`',
       quiz: 'Напиши:\n`/quiz Космос и планеты`',
@@ -702,11 +741,23 @@ export async function processTelegramUpdate(
 ): Promise<void> {
   const appOrigin = context.appOrigin || resolveAppOrigin();
 
-  // Bot API 10.4 widget interaction readiness
+  // Bot API 10.4 widget interaction: live council response right inside native widgets!
   if (update?.widget_query?.id) {
+    const payload = (update.widget_query.data || '').trim().slice(0, 600);
+    let replyData = JSON.stringify({ ok: true, ts: Date.now() });
+    if (payload) {
+      const aiMove = await runSilentDeliberation(
+        `Пользователь взаимодействует с интерактивным виджетом в Telegram. Данные состояния: ${payload}. ` +
+          'Ответь максимально кратко (строго JSON до 300 байт) с нужным ходом или ответом.',
+        { specialMode: 'fast', rawJsonOutput: true },
+      ).catch(() => null);
+      if (aiMove?.finalAnswer) {
+        replyData = aiMove.finalAnswer.slice(0, 900);
+      }
+    }
     await tgCall('answerWidgetQuery', {
       widget_query_id: update.widget_query.id,
-      data: JSON.stringify({ ok: true, ts: Date.now() }),
+      data: replyData,
     }).catch(() => undefined);
     return;
   }
@@ -732,11 +783,10 @@ export async function processTelegramUpdate(
 
   if (cmd === 'start' || cmd === 'help' || cmd === 'menu') {
     const status = await getSecretStatusAsync();
-    const calcMiniUrl = appOrigin ? buildMiniAppUrl(appOrigin, { preset: 'calc' }).url : undefined;
     await sendFormattedMessage(
       chatId,
       buildWelcomeText(status.totalActiveModels, status.activeProviders),
-      buildMainMenuKeyboard(calcMiniUrl),
+      buildMainMenuKeyboard(),
     );
     return;
   }
@@ -785,68 +835,238 @@ export async function processTelegramUpdate(
     return;
   }
 
-  if (cmd === 'calc') {
-    const initial = applyCalcKey(cmdArg ? cmdArg : '', cmdArg ? '=' : 'C');
-    await sendFormattedMessage(chatId, initial.displayText, initial.keyboard);
+  // Owner-only: inspect full bot repository file tree on GitHub
+  if (cmd === 'repo' || cmd === 'files') {
+    const auth = isBotEvolutionAllowed(userId, chatType);
+    if (!auth.allowed) {
+      await sendFormattedMessage(chatId, `🔒 ${auth.reason}`);
+      return;
+    }
+    const tree = await listRepoFiles();
+    if (!tree.ok) {
+      await sendFormattedMessage(chatId, `⚠️ ${tree.error}`);
+      return;
+    }
+    await sendFormattedMessage(
+      chatId,
+      `📂 **Файлы бота (${tree.files.length})**\nВетка: \`${tree.branch}\`\n\n` +
+        tree.files.map((f) => `• \`${f}\``).join('\n') +
+        `\n\nПрочитать: \`/read api/webhook.ts\`\nИзменить: \`/edit <описание задачи>\``,
+    );
     return;
   }
 
-  if (cmd === 'app') {
-    const idea = cmdArg || replyText;
-    if (!idea) {
-      await sendFormattedMessage(
+  // Owner-only: read any allowed source file directly from GitHub
+  if (cmd === 'read') {
+    const auth = isBotEvolutionAllowed(userId, chatType);
+    if (!auth.allowed) {
+      await sendFormattedMessage(chatId, `🔒 ${auth.reason}`);
+      return;
+    }
+    const targetPath = cmdArg.trim();
+    if (!targetPath) {
+      await sendFormattedMessage(chatId, 'Укажи путь к файлу: `/read api/webhook.ts`');
+      return;
+    }
+    const file = await readRepoFile(targetPath);
+    if (!file.ok || file.content === undefined) {
+      await sendFormattedMessage(chatId, `⚠️ ${file.error}`);
+      return;
+    }
+    if (file.content.length > 3200) {
+      await sendTelegramFile(
         chatId,
-        '🚀 Напиши, какое приложение собрать:\n' +
-          '• `/app калькулятор`\n' +
-          '• `/app таймер помодоро`\n' +
-          '• `/app генератор паролей`\n' +
-          '• `/app трекер воды с +250 мл`\n' +
-          '• `/app конвертер валют USD/EUR/RUB`',
+        'sendDocument',
+        'document',
+        Buffer.from(file.content, 'utf8'),
+        targetPath.split('/').pop() || 'file.ts',
+        'text/plain',
+        `Файл из репозитория: ${targetPath}`,
       );
       return;
     }
+    await sendFormattedMessage(chatId, `📄 **${targetPath}**\n\`\`\`ts\n${file.content}\n\`\`\``);
+    return;
+  }
 
-    const preset = detectAppPreset(idea);
-    if (preset) {
-      const titles: Record<AppPresetKind, [string, string]> = {
-        calc: ['🧮 Интерактивный калькулятор', 'Быстрый калькулятор с историей вычислений, поддержкой процентов и безопасным парсером формул.'],
-        pomodoro: ['⏱ Таймер Помодоро', 'Переключение режимов Фокус 25 / Отдых 5 / Пауза 15 со счётчиком сессий.'],
-        passgen: ['🔐 Генератор паролей', 'Криптостойкая генерация через Web Crypto API прямо в устройстве с копированием в один тап.'],
-      };
-      await sendInteractiveAppMessage(
+  // Owner-only: FULL multi-file code modification via AI council -> GitHub PR + Telegram Merge button!
+  if (cmd === 'edit') {
+    const auth = isBotEvolutionAllowed(userId, chatType);
+    if (!auth.allowed) {
+      await sendFormattedMessage(chatId, `🔒 ${auth.reason}`);
+      return;
+    }
+    const task = cmdArg || replyText;
+    if (!task) {
+      await sendFormattedMessage(
         chatId,
-        titles[preset][0],
-        titles[preset][1],
-        getPresetAppHtml(preset),
-        appOrigin,
-        preset,
+        '🧬 **Полное управление кодом бота**\n\n' +
+          'Напиши, что изменить, добавить или удалить в самом коде бота:\n' +
+          '• `/edit добавь команду /dice которая кидает кубик 1–6`\n' +
+          '• `/edit поменяй приветственное сообщение в меню`\n' +
+          '• `/edit убери кнопку CSV из главного меню`\n\n' +
+          'Консилиум сам прочитает файлы с GitHub, напишет изменения, создаст PR и пришлёт кнопку **Применить (Merge)** прямо сюда!',
       );
       return;
     }
 
     await tgCall('sendChatAction', { chat_id: chatId, action: 'typing' }).catch(() => undefined);
+    const progressRes = await tgCall('sendMessage', {
+      chat_id: chatId,
+      text: '🧬 Читаю репозиторий GitHub и подбираю нужные файлы…',
+    }).catch(() => null);
+    const progressId =
+      progressRes?.ok && progressRes.result && typeof (progressRes.result as { message_id?: number }).message_id === 'number'
+        ? (progressRes.result as { message_id: number }).message_id
+        : undefined;
+
+    const tree = await listRepoFiles();
+    if (!tree.ok) {
+      await sendFormattedMessage(chatId, `⚠️ ${tree.error}`, undefined, progressId);
+      return;
+    }
+
+    // Step 1: pick relevant files from real repo tree
+    const pickRes = await runSilentDeliberation(
+      `Задача по изменению Telegram-бота: "${task}".\n` +
+        `Вот реальный список файлов репозитория:\n${tree.files.join('\n')}\n\n` +
+        'Выбери от 1 до 3 файлов, которые нужно прочитать и изменить. Верни СТРОГО JSON-массив строк, например: ["api/webhook.ts","api/_tg_format.ts"].',
+      { specialMode: 'fast', rawJsonOutput: true },
+    );
+    const targetPaths = parseTargetFilesList(pickRes.finalAnswer, tree.files);
+
+    // Step 2: fetch real file contents
+    const loaded: Array<{ path: string; content: string }> = [];
+    for (const p of targetPaths) {
+      const f = await readRepoFile(p);
+      if (f.ok && f.content !== undefined && f.content.length < 36000) {
+        loaded.push({ path: p, content: f.content });
+      }
+    }
+    if (loaded.length === 0) {
+      await sendFormattedMessage(
+        chatId,
+        '⚠️ Выбранные файлы слишком большие для одного авто-запроса или недоступны. Укажи более узкую задачу или конкретный файл.',
+        undefined,
+        progressId,
+      );
+      return;
+    }
+
+    if (progressId) {
+      await tgCall('editMessageText', {
+        chat_id: chatId,
+        message_id: progressId,
+        text: `🧠 Консилиум проектирует и проверяет правку файлов: ${loaded.map((f) => f.path).join(', ')}…`,
+      }).catch(() => undefined);
+    }
+
+    // Step 3: multi-model council writes complete, safe TypeScript edits
+    const filesContext = loaded
+      .map((f) => `=== ФАЙЛ: ${f.path} ===\n${f.content}`)
+      .join('\n\n');
+
+    const editRes = await runSilentDeliberation(
+      `Ты команда старших инженеров этого Telegram-бота (TypeScript, ESM с расширениями .js в относительных импортах, Vercel Serverless).\n` +
+        `Задача владельца: "${task}"\n\n` +
+        `Текущие файлы:\n${filesContext}\n\n` +
+        'Верни СТРОГО валидный JSON без markdown:\n' +
+        '{"title":"короткий заголовок PR","explanation":"что изменено и зачем (по-русски)","files":[{"path":"api/...","action":"update|create|delete","summary":"кратко","content":"ПОЛНОЕ новое содержимое файла"}]}',
+      { specialMode: 'code', rawJsonOutput: true },
+    );
+
+    const plan = parseRepoEditPlan(editRes.finalAnswer);
+    if (!plan) {
+      await sendFormattedMessage(
+        chatId,
+        '⚠️ Консилиум не смог сформировать валидный JSON-план правки для этой задачи. Попробуй сформулировать изменение короче или разбить на 2 шага.',
+        undefined,
+        progressId,
+      );
+      return;
+    }
+
+    const pr = await applyMultiFileEditPr(plan);
+    if (!pr.ok || !pr.prNumber) {
+      await sendFormattedMessage(chatId, `⚠️ Ошибка создания PR: ${pr.error}`, undefined, progressId);
+      return;
+    }
+
+    const fileList = plan.files.map((f) => `• \`${f.action}\` \`${f.path}\`${f.summary ? ` — ${f.summary}` : ''}`).join('\n');
+    await sendFormattedMessage(
+      chatId,
+      `🚀 **Готов Pull Request #${pr.prNumber}: ${plan.title}**\n\n` +
+        `${plan.explanation}\n\n` +
+        `**Файлы:**\n${fileList}\n\n` +
+        `Нажми **Применить**, и Vercel автоматически переобновит бота на новый код!`,
+      {
+        inline_keyboard: [
+          [
+            { text: `✅ Применить (Merge #${pr.prNumber})`, callback_data: `mergepr:${pr.prNumber}` },
+            { text: '🗑 Отклонить', callback_data: `closepr:${pr.prNumber}` },
+          ],
+          ...(pr.prUrl ? [[{ text: '🔍 Посмотреть diff на GitHub', url: pr.prUrl }]] : []),
+        ],
+      },
+      progressId,
+    );
+    return;
+  }
+
+  // Dynamic universal mini-app generation (NO hardcoded templates!)
+  if (cmd === 'app' || (!cmd && isMiniAppBuildRequest(rawText || replyText))) {
+    const idea = cmd === 'app' ? cmdArg || replyText : [rawText, replyText].filter(Boolean).join('\n\n');
+    if (!idea) {
+      await sendFormattedMessage(
+        chatId,
+        '🚀 Опиши ЛЮБОЕ интерактивное мини-приложение:\n' +
+          '• `/app космический кликер с уровнями и магазином`\n' +
+          '• `/app крестики-нолики против нейросети`\n' +
+          '• `/app любая твоя идея`',
+      );
+      return;
+    }
+
+    const wantsPython = /питон|python|\.py/i.test(idea);
+    await tgCall('sendChatAction', { chat_id: chatId, action: 'typing' }).catch(() => undefined);
     const waitRes = await tgCall('sendMessage', {
       chat_id: chatId,
-      text: '🚀 Консилиум собирает компактное интерактивное мини-приложение…',
+      text: '🚀 Консилиум собирает интерактивное мини-приложение с нуля под твой запрос…',
     }).catch(() => null);
     const waitId =
       waitRes?.ok && waitRes.result && typeof (waitRes.result as { message_id?: number }).message_id === 'number'
         ? (waitRes.result as { message_id: number }).message_id
         : undefined;
 
-    const appPrompt =
-      `Создай ОДИН максимально компактный самодостаточный интерактивный HTML-виджет на русском языке по запросу: "${idea}".\n` +
-      'Строгие требования: (1) ВЕСЬ код (HTML + CSS + JS) внутри одного файла без внешних ссылок, шрифтов и fetch. ' +
-      '(2) Используй CSS-переменные Telegram (--tg-theme-bg-color, --tg-theme-text-color, --tg-theme-secondary-bg-color, --tg-theme-button-color). ' +
-      '(3) Размер минимальный (желательно до 3.5 КБ в сжатом виде, чтобы влезать в лимит Telegram Bot API 10.4). ' +
-      '(4) Никакого eval/new Function. (5) Верни ТОЛЬКО готовый HTML-код в блоке ```html ... ```.';
+    const appPrompt = buildDynamicAppPrompt(idea, wantsPython);
     const built = await runSilentDeliberation(appPrompt, { specialMode: 'code' });
-    const html = safeWrapMiniAppHtml(built.finalAnswer, idea.slice(0, 40));
+    const artifacts = detectCodeArtifacts(built.finalAnswer);
+    const html = safeWrapMiniAppHtml(artifacts.hasHtmlApp ? artifacts.htmlApp : built.finalAnswer, idea.slice(0, 40));
 
     if (waitId) {
       await tgCall('deleteMessage', { chat_id: chatId, message_id: waitId }).catch(() => undefined);
     }
-    await sendInteractiveAppMessage(chatId, `🚀 ${idea.slice(0, 50)}`, 'Собрано консилиумом ИИ специально под твой запрос.', html, appOrigin);
+
+    const extraButtons: Array<Array<{ text: string; callback_data?: string }>> = [];
+    const runId = saveRunTrace(built);
+    const bottomRow: Array<{ text: string; callback_data?: string }> = [
+      { text: '🔍 Кто собирал', callback_data: `trace:${runId}` },
+    ];
+    if (artifacts.hasPythonCode) {
+      bottomRow.push({ text: '🐍 Скачать .py', callback_data: `py:${runId}` });
+    }
+    extraButtons.push(bottomRow);
+
+    await sendInteractiveAppMessage(
+      chatId,
+      `🚀 ${idea.slice(0, 55)}`,
+      wantsPython
+        ? 'Собрано консилиумом ИИ с нуля — внутри и рабочее приложение, и Python-код.'
+        : 'Собрано консилиумом ИИ с нуля под твой запрос.',
+      html,
+      appOrigin,
+      extraButtons,
+    );
     return;
   }
 
@@ -1298,18 +1518,19 @@ export async function processTelegramUpdate(
   }
 
   const runId = saveRunTrace(result);
-  const artifacts = detectCodeArtifacts(prompt, result.finalAnswer);
-  const presetUrl =
-    appOrigin && artifacts.preset
-      ? buildMiniAppUrl(appOrigin, { preset: artifacts.preset }).url
-      : undefined;
+  const artifacts = detectCodeArtifacts(result.finalAnswer);
+  let dynamicWebAppUrl: string | undefined;
+  if (appOrigin && artifacts.hasHtmlApp) {
+    const wrapped = safeWrapMiniAppHtml(artifacts.htmlApp, prompt.slice(0, 40));
+    const link = buildMiniAppUrl(appOrigin, wrapped, process.env.TELEGRAM_WEBHOOK_SECRET);
+    if (link.fitsUrl) dynamicWebAppUrl = link.url;
+  }
 
   await sendFormattedMessage(
     chatId,
     result.finalAnswer,
     buildAnswerActionKeyboard(runId, {
-      webAppUrl: presetUrl,
-      showInlineCalc: artifacts.isCalculator,
+      webAppUrl: dynamicWebAppUrl,
       hasPythonCode: artifacts.hasPythonCode,
     }),
     progressId,

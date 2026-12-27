@@ -34,11 +34,14 @@ const RESERVED_COMMANDS = new Set([
   'file',
   'ask',
   'app',
-  'calc',
   'build',
   'skills',
   'delcmd',
   'patch',
+  'repo',
+  'read',
+  'edit',
+  'probe',
 ]);
 
 const VALID_STYLES = new Set<CustomCommandStyle>(['council', 'debate', 'fast', 'csv', 'quiz', 'app']);
@@ -140,32 +143,29 @@ export function removeCustomCommand(name: string): boolean {
   return ensureStore().delete(name.toLowerCase().replace(/^\//, ''));
 }
 
+export const DEFAULT_OWNER_ID = '8421570211';
+
 export function isBotEvolutionAllowed(
   userId: number | undefined,
-  chatType: string | undefined,
+  _chatType: string | undefined,
   env: Record<string, string | undefined> = process.env,
 ): { allowed: boolean; reason?: string } {
-  const rawAdmins = (env.TELEGRAM_ADMIN_IDS || '').trim();
-  if (rawAdmins) {
-    const allowedIds = rawAdmins
-      .split(',')
-      .map((x) => x.trim())
-      .filter((x) => /^\d+$/.test(x));
-    if (allowedIds.length > 0) {
-      if (userId && allowedIds.includes(String(userId))) {
-        return { allowed: true };
-      }
-      return { allowed: false, reason: 'Команда изменения бота доступна только владельцу (TELEGRAM_ADMIN_IDS).' };
+  const rawAdmins = (env.TELEGRAM_ADMIN_IDS || '').trim() || DEFAULT_OWNER_ID;
+  const allowedIds = rawAdmins
+    .split(',')
+    .map((x) => x.trim())
+    .filter((x) => /^\d+$/.test(x));
+
+  if (allowedIds.length > 0) {
+    if (userId && allowedIds.includes(String(userId))) {
+      return { allowed: true };
     }
-  }
-  // Safe default when TELEGRAM_ADMIN_IDS is not configured: private chats only
-  if (chatType && chatType !== 'private') {
     return {
       allowed: false,
-      reason: 'В группах изменение бота ограничено. Используйте личный чат с ботом или задайте TELEGRAM_ADMIN_IDS.',
+      reason: 'Управление кодом и функциями бота доступно только владельцу.',
     };
   }
-  return { allowed: true };
+  return { allowed: false, reason: 'Не задан TELEGRAM_ADMIN_IDS.' };
 }
 
 export interface GitHubPrResult {

@@ -1,5 +1,5 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { getPresetAppHtml, verifyAndDecodeAppToken, type AppPresetKind } from './_apps.js';
+import { verifyAndDecodeAppToken } from './_apps.js';
 
 type VercelRequest = IncomingMessage & {
   query?: Record<string, string | string[] | undefined>;
@@ -8,7 +8,6 @@ type VercelRequest = IncomingMessage & {
 
 type VercelResponse = ServerResponse & {
   status: (code: number) => VercelResponse;
-  send?: (body: string) => VercelResponse;
 };
 
 function readParam(req: VercelRequest, name: string): string {
@@ -38,12 +37,6 @@ export default async function handler(req: VercelRequest, res: VercelResponse): 
     return;
   }
 
-  const preset = readParam(req, 'preset').trim() as AppPresetKind;
-  if (preset === 'calc' || preset === 'pomodoro' || preset === 'passgen') {
-    sendHtml(res, 200, getPresetAppHtml(preset));
-    return;
-  }
-
   const d = readParam(req, 'd').trim();
   const s = readParam(req, 's').trim();
   const html = verifyAndDecodeAppToken(d, s, process.env.TELEGRAM_WEBHOOK_SECRET);
@@ -54,7 +47,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse): 
       403,
       '<!doctype html><html lang="ru"><head><meta charset="utf-8"><title>Ошибка</title></head>' +
         '<body style="background:#0f172a;color:#f8fafc;font-family:sans-serif;padding:32px;text-align:center">' +
-        '<h2>Ссылка недействительна</h2><p>Откройте мини-приложение через кнопку в Telegram-боте.</p></body></html>',
+        '<h2>Ссылка недействительна</h2><p>Создайте интерактивное приложение через запрос к боту.</p></body></html>',
     );
     return;
   }

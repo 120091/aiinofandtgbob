@@ -57,7 +57,11 @@ test('buildBotCommands defines concise unique Telegram slash commands and merges
   assert.ok(names.has('pptx'));
   assert.ok(names.has('csv'));
   assert.ok(names.has('app'));
-  assert.ok(names.has('calc'));
+  assert.ok(!names.has('calc'));
+  assert.ok(names.has('repo'));
+  assert.ok(names.has('read'));
+  assert.ok(names.has('edit'));
+  assert.ok(names.has('probe'));
   assert.ok(names.has('build'));
   assert.ok(names.has('skills'));
   assert.ok(names.has('patch'));

@@ -138,18 +138,20 @@ export function extractCsvTable(raw: string): string {
 export function buildBotCommands(extraCommands: BotCommandSpec[] = []): BotCommandSpec[] {
   const base: BotCommandSpec[] = [
     { command: 'start', description: 'Запуск и меню консилиума ИИ' },
-    { command: 'menu', description: 'Панель режимов и возможностей' },
-    { command: 'app', description: 'Мини-приложение или виджет в TG' },
-    { command: 'calc', description: 'Живой калькулятор прямо в чате' },
-    { command: 'debate', description: 'Глубокий скрытый спор моделей' },
-    { command: 'full', description: 'Ответ + полный ход спора ИИ' },
-    { command: 'build', description: 'ИИ сами добавят команду в бота' },
+    { command: 'menu', description: 'Панель режимов и управления ботом' },
+    { command: 'app', description: 'Создать мини-приложение по описанию' },
+    { command: 'edit', description: 'Изменить любой код бота через ИИ' },
+    { command: 'repo', description: 'Показать все файлы кода бота' },
+    { command: 'read', description: 'Прочитать файл кода с GitHub' },
+    { command: 'build', description: 'Быстро добавить новую команду ИИ' },
     { command: 'skills', description: 'Команды, созданные самими ИИ' },
-    { command: 'patch', description: 'Предложить PR-правку на GitHub' },
+    { command: 'patch', description: 'Синхронизировать навыки в GitHub PR' },
     { command: 'delcmd', description: 'Удалить созданную ИИ команду' },
     { command: 'models', description: 'Все живые модели и провайдеры' },
     { command: 'probe', description: 'Живой тест всех моделей и скорости' },
     { command: 'status', description: 'Состояние ключей и автозамен' },
+    { command: 'debate', description: 'Глубокий скрытый спор моделей' },
+    { command: 'full', description: 'Ответ + полный ход спора ИИ' },
     { command: 'code', description: 'Совет для кода и поиска багов' },
     { command: 'summary', description: 'Краткая выжимка текста или файла' },
     { command: 'translate', description: 'Точный перевод с проверкой стиля' },
@@ -176,23 +178,20 @@ export function buildBotCommands(extraCommands: BotCommandSpec[] = []): BotComma
   return base.slice(0, 95);
 }
 
-export function buildMainMenuKeyboard(calcWebAppUrl?: string) {
-  const firstRow = calcWebAppUrl
-    ? [
-        { text: '🚀 Мини-приложение', web_app: { url: calcWebAppUrl } },
-        { text: '🧮 Калькулятор в чате', callback_data: 'action:calc' },
-      ]
-    : [
-        { text: '🚀 Мини-приложение', callback_data: 'hint:app' },
-        { text: '🧮 Калькулятор в чате', callback_data: 'action:calc' },
-      ];
-
+export function buildMainMenuKeyboard() {
   return {
     inline_keyboard: [
-      firstRow,
       [
-        { text: '🛠 Добавить команду (ИИ)', callback_data: 'hint:build' },
+        { text: '🚀 Создать мини-апп', callback_data: 'hint:app' },
+        { text: '🧬 Изменить код бота', callback_data: 'hint:edit' },
+      ],
+      [
+        { text: '📂 Файлы бота', callback_data: 'action:repo' },
+        { text: '🛠 Добавить команду', callback_data: 'hint:build' },
+      ],
+      [
         { text: '🧰 Навыки ИИ', callback_data: 'action:skills' },
+        { text: '🧪 Тест моделей', callback_data: 'action:probe' },
       ],
       [
         { text: '⚔️ Глубокий спор', callback_data: 'hint:debate' },
@@ -216,7 +215,6 @@ export function buildMainMenuKeyboard(calcWebAppUrl?: string) {
 
 export interface AnswerActionExtras {
   webAppUrl?: string;
-  showInlineCalc?: boolean;
   hasPythonCode?: boolean;
 }
 
@@ -225,10 +223,7 @@ export function buildAnswerActionKeyboard(runId: string, extras: AnswerActionExt
 
   const smartRow: Array<{ text: string; callback_data?: string; web_app?: { url: string } }> = [];
   if (extras.webAppUrl) {
-    smartRow.push({ text: '🚀 Запустить в TG', web_app: { url: extras.webAppUrl } });
-  }
-  if (extras.showInlineCalc) {
-    smartRow.push({ text: '🧮 В чате', callback_data: 'action:calc' });
+    smartRow.push({ text: '🚀 Открыть мини-апп в TG', web_app: { url: extras.webAppUrl } });
   }
   if (extras.hasPythonCode) {
     smartRow.push({ text: '🐍 Скачать .py', callback_data: `py:${runId}` });
