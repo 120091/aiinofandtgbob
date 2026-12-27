@@ -1,12 +1,6 @@
 import crypto from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { GoogleGenAI } from '@google/genai';
-import {
-  buildPptxBuffer,
-  extractTextFromDocx,
-  extractTextFromPptx,
-  parseSlideOutline,
-} from './_office.js';
 import { getGeminiApiKey, getSecretStatusAsync, runSilentDeliberation } from './_council.js';
 
 type VercelRequest = IncomingMessage & {
@@ -288,6 +282,7 @@ export async function processTelegramUpdate(update: TelegramUpdate): Promise<voi
       `Составь структуру презентации на 6–8 слайдов на русском языке по теме: "${topic}". ` +
       'Верни СТРОГО JSON вида {"slides":[{"title":"Заголовок","bullets":["Тезис 1","Тезис 2"],"notes":"Заметка спикера"}]}.';
     const result = await runSilentDeliberation(slidePrompt, { rawJsonOutput: true });
+    const { parseSlideOutline, buildPptxBuffer } = await import('./_office.js');
     const slides = parseSlideOutline(result.finalAnswer, topic);
     const pptxBuffer = await buildPptxBuffer(topic, slides);
     await sendTelegramFile(
@@ -403,9 +398,11 @@ export async function processTelegramUpdate(update: TelegramUpdate): Promise<voi
       const mime = doc.mime_type || 'application/octet-stream';
       const name = doc.file_name || 'document';
       if (/\.pptx$/i.test(name)) {
+        const { extractTextFromPptx } = await import('./_office.js');
         const extracted = await extractTextFromPptx(file.bytes);
         prompt = `${prompt || 'Разбери презентацию по слайдам и предложи улучшения.'}\n\n[Презентация ${name}]\n${extracted}`;
       } else if (/\.docx$/i.test(name)) {
+        const { extractTextFromDocx } = await import('./_office.js');
         const extracted = await extractTextFromDocx(file.bytes);
         prompt = `${prompt || 'Проанализируй документ и выдели главное.'}\n\n[Документ ${name}]\n${extracted}`;
       } else if (mime === 'application/pdf' || /\.pdf$/i.test(name)) {

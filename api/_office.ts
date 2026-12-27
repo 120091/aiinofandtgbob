@@ -1,6 +1,3 @@
-import JSZip from 'jszip';
-import PptxGenJS from 'pptxgenjs';
-
 export interface SlideSpec {
   title: string;
   bullets: string[];
@@ -37,7 +34,18 @@ export function extractTextFromXmlRuns(xml: string, tagName: 'a:t' | 'w:t'): str
   return parts.join(' ').replace(/\s+/g, ' ').trim();
 }
 
+async function loadJSZip() {
+  const mod = await import('jszip');
+  return (mod.default ?? mod) as typeof import('jszip');
+}
+
+async function loadPptxGenJS() {
+  const mod = await import('pptxgenjs');
+  return (mod.default ?? mod) as unknown as new () => InstanceType<typeof import('pptxgenjs').default>;
+}
+
 export async function extractTextFromPptx(buffer: Buffer): Promise<string> {
+  const JSZip = await loadJSZip();
   const zip = await JSZip.loadAsync(buffer);
   const slidePaths = sortSlidePaths(
     Object.keys(zip.files).filter((name) => /^ppt\/slides\/slide\d+\.xml$/i.test(name)),
@@ -58,6 +66,7 @@ export async function extractTextFromPptx(buffer: Buffer): Promise<string> {
 }
 
 export async function extractTextFromDocx(buffer: Buffer): Promise<string> {
+  const JSZip = await loadJSZip();
   const zip = await JSZip.loadAsync(buffer);
   const docFile = zip.files['word/document.xml'];
   if (!docFile) {
@@ -126,6 +135,7 @@ export function parseSlideOutline(rawText: string, fallbackTitle: string): Slide
 }
 
 export async function buildPptxBuffer(deckTitle: string, slides: SlideSpec[]): Promise<Buffer> {
+  const PptxGenJS = await loadPptxGenJS();
   const pptx = new PptxGenJS();
   pptx.layout = 'LAYOUT_WIDE';
   pptx.author = 'Консилиум AI';
