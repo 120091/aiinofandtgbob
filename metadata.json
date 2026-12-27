@@ -1,0 +1,6 @@
+{
+  "name": "Консилиум — Студия ИИ-бота для Telegram",
+  "description": "Рабочая среда для сборки универсального мультимодального Telegram-бота с консенсусом бесплатных нейросетей (Gemini, NVIDIA NIM, Groq, OpenRouter и др.), живым тестом совета моделей и генератором готового Python-кода.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

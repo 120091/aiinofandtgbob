@@ -1,0 +1,20 @@
+{
+  "functions": {
+    "api/webhook.ts": {
+      "maxDuration": 60
+    },
+    "api/set-webhook.ts": {
+      "maxDuration": 15
+    }
+  },
+  "rewrites": [
+    {
+      "source": "/api/(.*)",
+      "destination": "/api/$1"
+    },
+    {
+      "source": "/(.*)",
+      "destination": "/index.html"
+    }
+  ]
+}
